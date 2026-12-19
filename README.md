@@ -127,6 +127,8 @@ Cost has three modes, set by the **`cost_mode`** valve:
 In `estimate` mode the price is resolved as: your manual **`price_map`** valve → live models.dev
 `api.json` (per-provider prices, cached ~24h) → a built-in offline price table. Cached and reasoning tokens are priced correctly.
 
+To use an independently refreshed provider-specific catalog in the existing per-response estimate, enable `fetch_prices_from_llm_prices` and set `LLM_PRICES_KEY` in the Open WebUI server environment. [Activate the hourly pricing catalog](https://prices.tensorust.com/checkout?plan=pro&channel=sdk-downstream-openwebui-usage&context=price-freshness). The filter caches the catalog for an hour, keeps manual prices and provider-reported bills at their existing priority, and uses the normal pricing sources if live rates are unavailable. The key stays in the server environment.
+
 - **`price_map`** matches any part of the model id (`{"deepseek": {...}}` prices every DeepSeek model).
 - **models.dev and the built-in table** match only the model's own id, also behind a provider prefix
   (`openai/gpt-6.1-terra`, a connection prefix `openai.gpt-6.1-terra`, `au.anthropic.claude-opus-4-8`). A

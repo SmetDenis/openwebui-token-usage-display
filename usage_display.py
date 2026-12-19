@@ -3,7 +3,7 @@ title: Token Usage & Cost Display
 author: smetdenis
 author_url: https://github.com/SmetDenis
 git_url: https://github.com/SmetDenis/openwebui-token-usage-display.git
-version: 2.11.1
+version: 2.12.0
 license: MIT
 description: Shows token counts (input/output/total, running chat token total, reasoning, cached, audio), generation time, tokens/sec, native prefill tokens/sec, context-window utilization, a truncation marker when a response hits its output-token limit, message/chat cost and (opt-in) the remaining OpenRouter account balance below each AI response. The metric order, separator, icon style (emoji/simple/off), compact number format and a cost-display threshold are admin-configurable. Reads OWUI-normalized usage across providers (OpenAI Chat & Responses API, Anthropic, Gemini, Ollama, llama.cpp), falls back to tiktoken. Cost is native when the provider/proxy reports it (OpenRouter/LiteLLM), or optionally estimated from models.dev prices. Context sizes come first from the live window of a llama-swap / llama.cpp router reached through the model's own OWUI connection, then from what the serving backend lists for the model (llama.cpp, llama-swap, vLLM), then from an opt-in llama.cpp/llama-swap probe, an optional live models.dev fetch and a built-in table (seeded from models.dev). Workspace/custom ("agent") models resolve context and cost via their base model. Works on Open WebUI 0.9.0+ (built around the 0.10.x structured-output/normalized-usage model; degrades gracefully on 0.9.x). tiktoken is optional (soft import). With debug_mode, the diagnostic payload also carries the selected model/provider (sanitized, safe to share), a full cost breakdown with price provenance (incl. the provider's own cost_details when present), a web-search-usage hint, context-window provenance, and a valves snapshot.
 required_open_webui_version: 0.9.0
@@ -122,11 +122,14 @@ except Exception:  # noqa: BLE001  # pragma: no cover - same load-must-not-fail 
     aiohttp = None
     _AIOHTTP_AVAILABLE = False
 
+import hashlib
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
@@ -150,8 +153,11 @@ _modelsdev_cache: dict[str, Any] = {"map": None, "expiry": 0.0, "status": "not_f
 # Cached models.dev price map (id -> {input,output,cache_read,cache_write} USD/1M), same shape as above.
 _modelsdev_prices_cache: dict[str, Any] = {"map": None, "expiry": 0.0, "status": "not_fetched", "fetched_at": None}
 
+# Optional provider-specific live catalog; scoped to the configured credential's hash.
+_llm_prices_cache: dict[str, Any] = {"map": {}, "providers": set(), "expiry": 0.0, "key_hash": ""}
+
 # Static context-window table — offline default, seeded from models.dev (2026-07), refreshed before every
-# release from the report of scripts/refresh_tables.py (last: 2026-11). Hand-written on purpose: family keys
+# release from the report of scripts/refresh_tables.py (last: 2026-12). Hand-written on purpose: family keys
 # keep older and future members covered. Matched as a case-insensitive substring of the model id; the
 # LONGEST matching key wins, so specific keys (gpt-4o) override generic ones (gpt-4). Enable the
 # `fetch_context_from_modelsdev` valve for always-current sizes across every model.
@@ -187,6 +193,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "claude-fable-5": 1000000,
     "claude": 200000,
     # --- Google Gemini (3.x is the current generation) ---
+    "deep-research-max-preview": 1048576,
+    "deep-research-preview": 1048576,
     "gemini-3.5": 1048576,
     "gemini-3.1": 1048576,
     "gemini-3": 1048576,
@@ -218,6 +226,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "grok": 256000,
     # --- Mistral ---
     "mistral-large-4": 1048576,
+    "mistral-large-latest": 1048576,
+    "mistral-5-": 1048576,
     "mistral-large": 262144,
     "mistral-medium": 262144,
     "mistral-small": 262144,
@@ -258,6 +268,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "kimi-k2": 262144,
     "kimi": 200000,
     # --- Zhipu GLM ---
+    "glm-5.4": 1000000,
+    "glm-5-4": 1048576,
     "glm-5.3": 1000000,
     "glm-5-3": 1048576,  # Mistral's id for it (zai-glm-5-3)
     "glm-5.2": 1000000,
@@ -270,6 +282,7 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "glm-4.5": 131072,
     "glm": 131072,
     # --- MiniMax ---
+    "minimax-m4": 1000000,
     "minimax-m3": 1000000,
     "minimax": 204800,
     # --- Cohere Command ---
@@ -291,60 +304,71 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
 # or price_map. Rates are models.dev's base tier (long-context tiers are not modelled) and its own
 # cache_read/cache_write fields; an id several vendors list keeps the first vendor's price.
 # BEGIN generated static prices
-# models.dev https://models.dev/api.json of 2026-11-12: 42 models released on or after 2026-07-12.
+# models.dev https://models.dev/api.json of 2026-12-19: 53 models released on or after 2026-08-19.
 _STATIC_PRICES: dict[str, dict[str, float]] = {
     # --- openai ---
     "gpt-6-astra": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
+    "gpt-6-astra-healthcare": {"input": 10.0, "output": 50.0, "cache_read": 1.0},
     "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
+    "gpt-6-luna-healthcare": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "gpt-6-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
     "gpt-6.1-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.1-sol-healthcare": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
     "gpt-6.1-terra": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
-    "gpt-daybreak-blue-latest": {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0},
-    "gpt-daybreak-red-latest": {"input": 12.5, "output": 75.0, "cache_read": 1.25, "cache_write": 15.625},
+    "gpt-6.1-terra-healthcare": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.2-astra-healthcare": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.2-sol-healthcare": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.3-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.3-astra-healthcare": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
     # --- anthropic ---
     "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_write": 12.5},
     "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.2, "cache_write": 10.0},
     "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
-    "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0},
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
     # --- google ---
-    "gemini-3.5-flash-lite": {"input": 0.3, "output": 2.5, "cache_read": 0.03},
-    "gemini-3.6-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-3.7-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-4-argon": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
-    "gemini-4-carbon": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
-    "gemini-flash-latest": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-flash-lite-latest": {"input": 0.3, "output": 2.5, "cache_read": 0.03},
+    "gemini-3.8-flash": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+    "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+    "gemini-4-hydrogen": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
+    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15},
+    "gemini-flash-latest": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+    "gemini-helium": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
     # --- deepseek ---
     "deepseek-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
-    "deepseek-v4-pro": {"input": 0.66, "output": 1.98, "cache_read": 0.022},
     # --- xai ---
-    "grok-4.6": {"input": 2.0, "output": 6.0, "cache_read": 0.5},
     "grok-4.7": {"input": 2.0, "output": 6.0, "cache_read": 0.5},
     # --- moonshotai ---
-    "kimi-k3": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.0},
     "kimi-k3.1-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.0},
     "kimi-k3.1-pro-highspeed": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
     # --- zai ---
-    "glm-5.3": {"input": 1.4, "output": 4.4, "cache_read": 0.26},
     "glm-5.3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
     "glm-5.3-flashx": {"input": 0.37, "output": 1.25, "cache_read": 0.075},
+    "glm-5.3-flashx-legal": {"input": 0.37, "output": 1.25, "cache_read": 0.075},
+    "glm-5.4": {"input": 1.4, "output": 4.4, "cache_read": 0.26},
     # --- minimax ---
     "minimax-m3.1-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.015},
+    "minimax-m4": {"input": 0.8, "output": 3.1, "cache_read": 0.05},
+    "minimax-m4-highspeed": {"input": 1.6, "output": 6.2, "cache_read": 0.1},
     # --- mistral ---
     "deepseek-v4-1-flash-1017": {"input": 0.3, "output": 1.2, "cache_read": 0.007},
+    "mistral-5-flash": {"input": 0.21, "output": 0.6, "cache_read": 0.025},
+    "mistral-5-nano": {"input": 0.105, "output": 0.3, "cache_read": 0.0125},
     "mistral-large-4": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
-    "mistral-large-4-0-8": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
-    "zai-glm-5-3": {"input": 1.4, "output": 4.4, "cache_read": 0.14},
+    "mistral-large-latest": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
     "zai-glm-5-3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
+    "zai-glm-5-4": {"input": 1.4, "output": 4.4, "cache_read": 0.18},
     # --- alibaba ---
-    "deepseek-v4-flash-0731": {"input": 0.44, "output": 1.32, "cache_read": 0.088},
-    "qwen3.7-flash": {"input": 0.03, "output": 0.13, "cache_read": 0.006, "cache_write": 0.0375},
-    "qwen3.8-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016, "cache_write": 0.2},
-    "qwen3.8-max": {"input": 2.0, "output": 6.0, "cache_read": 0.25, "cache_write": 2.5},
+    "deepseek-v4.1-flash-1214": {"input": 0.3, "output": 1.2, "cache_read": 0.006},
+    "kimi-k3.1-pro-prime": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+    "mindlab/macaron-v1.1-coding-venti": {"input": 1.19, "output": 3.74, "cache_read": 0.22, "cache_write": 0.22},
+    "mindlab/macaron-v1.1-venti": {"input": 1.19, "output": 3.74, "cache_read": 0.22, "cache_write": 0.22},
+    "mindlab/macaron-v1.1-venti-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 0.1},
+    "qwen3.8-flash": {"input": 0.113, "output": 0.382, "cache_read": 0.014, "cache_write": 0.177},
     "qwen3.8-omni-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016},
+    "qwen4-35b-a3b": {"input": 0.06, "output": 0.36, "cache_read": 0.003, "cache_write": 0.075},
+    "qwen4-max": {"input": 1.413, "output": 4.24, "cache_read": 0.071, "cache_write": 1.767},
 }
 # END generated static prices
 
@@ -988,6 +1012,8 @@ def _render_cost(s: _Stats) -> str | None:
     if cost["message"] is not None and cost["message"] >= s.valves.cost_min_display:
         prefix = "≈" if cost["message_est"] else ""
         return _with_icon(_icon(s.valves, "cost"), f"{prefix}{_format_cost(cost['message'])}")
+    if cost.get("pricing_hint"):
+        return "Cost unavailable; see price_map or hourly catalog in Functions settings"
     return None
 
 
@@ -1232,6 +1258,16 @@ class Filter:
                 "Off = static table only."
             ),
         )
+        fetch_prices_from_llm_prices: bool = Field(
+            default=False,
+            description=(
+                "In estimate mode, use the optional hourly provider-specific llm-prices catalog before "
+                "models.dev. Set LLM_PRICES_KEY in the server environment. Activate at "
+                "https://prices.tensorust.com/checkout?plan=pro&channel=sdk-downstream-openwebui-usage"
+                "&context=price-freshness. "
+                "Provider-reported costs and the manual price map keep priority."
+            ),
+        )
         modelsdev_api_url: str = Field(
             default="https://models.dev/api.json",
             description="models.dev price endpoint used when fetch_prices_from_modelsdev is on.",
@@ -1286,6 +1322,7 @@ class Filter:
     def __init__(self) -> None:
         """Instantiate the admin valves with defaults; OWUI replaces them with the saved ones."""
         self.valves = self.Valves()
+        self._cost_hint_shown = False
 
     # --- inlet: record start time + capture context hints ----------------------
 
@@ -1461,6 +1498,7 @@ class Filter:
             cost = await self._resolve_cost(usage, tokens, messages, model_id)
         except Exception:  # noqa: BLE001
             cost = {"message": None, "message_est": False, "cumulative": None, "cumulative_est": False}
+        self._add_cost_hint(cost, tokens, model_id, __user__)
         try:
             balance = await self._resolve_balance(__model__, __user__, __request__)
         except Exception:  # noqa: BLE001
@@ -2295,6 +2333,23 @@ class Filter:
 
     # --- cost ------------------------------------------------------------------
 
+    def _add_cost_hint(
+        self, cost: dict[str, Any], tokens: dict[str, Any], model_id: str, user: dict[str, Any] | None
+    ) -> None:
+        """Show administrators a one-time pricing settings hint for an unresolved cloud estimate."""
+        if (
+            not self._cost_hint_shown
+            and (user or {}).get("role") == "admin"
+            and self.valves.cost_mode == "estimate"
+            and not self.valves.fetch_prices_from_llm_prices
+            and cost["message"] is None
+            and model_id.lower().split("/", 1)[0]
+            in {"openai", "anthropic", "google", "deepseek", "xai", "mistral", "cohere"}
+            and tokens["total"]
+        ):
+            cost["pricing_hint"] = True
+            self._cost_hint_shown = True
+
     async def _resolve_cost(
         self, usage: dict[str, Any] | None, tokens: dict[str, Any], messages: list[Any], model_id: str
     ) -> dict[str, Any]:
@@ -2528,6 +2583,15 @@ class Filter:
         """
         if not price:
             return None
+        tier = price.get("long_context")
+        if isinstance(tier, dict) and isinstance(tier.get("rates"), dict):
+            threshold = _num(tier.get("threshold"))
+            fresh = bag.get("fresh_input")
+            if fresh is None:
+                fresh = bag.get("input")
+            prompt = (fresh or 0) + (bag.get("cached") or 0) + (bag.get("cache_write") or 0)
+            if threshold is not None and prompt > threshold:
+                price = {**price, **tier["rates"]}
         p_in = _num(price.get("input"))
         p_out = _num(price.get("output"))
         if p_in is None and p_out is None:
@@ -2595,6 +2659,11 @@ class Filter:
         key = _longest_key_match(table, model_id)
         if key is not None and table[key]:
             return table[key], {"source": "price_map", "matched_key": key}
+        if self.valves.fetch_prices_from_llm_prices:
+            live, providers = await self._llm_prices_map()
+            live_key = self._llm_prices_key(live, providers, model_id)
+            if live_key is not None:
+                return live[live_key], {"source": "llm-prices-live", "matched_key": live_key}
         if self.valves.fetch_prices_from_modelsdev:
             mtable = await self._modelsdev_prices_map()
             mkey = _price_key(mtable, model_id)
@@ -2604,6 +2673,102 @@ class Filter:
         if skey is not None:
             return _STATIC_PRICES[skey], {"source": "static", "matched_key": skey}
         return None, {"source": "none", "matched_key": None}
+
+    @staticmethod
+    def _llm_prices_key(table: dict[str, Any], providers: set[str], model_id: str) -> str | None:
+        """Match exact IDs; an explicit host never falls through to another seller's bare ID."""
+        current = model_id.lower()
+        while current:
+            if current in table:
+                return current
+            cut = _PRICE_PREFIX_CUT.search(current)
+            if cut is None or current[: cut.start()] in providers:
+                return None
+            current = current[cut.end() :]
+        return None
+
+    @staticmethod
+    def _parse_llm_prices(data: object) -> tuple[dict[str, Any], set[str]]:  # noqa: C901, PLR0912
+        if not isinstance(data, dict) or data.get("unit") != "USD per 1M tokens":
+            return {}, set()
+        rows = data.get("models")
+        if not isinstance(rows, list):
+            return {}, set()
+        table: dict[str, Any] = {}
+        bare: dict[str, dict[str, Any] | None] = {}
+        providers: set[str] = {"ollama", "vllm", "llamacpp", "local"}
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("provider"), str)
+                or not isinstance(row.get("model"), str)
+            ):
+                continue
+            provider = row["provider"].lower()
+            providers.add(provider)
+            if row.get("status") == "retired":
+                continue
+            rates = Filter._llm_prices_rates(row)
+            if rates is None or "input" not in rates or "output" not in rates:
+                continue
+            long_context = row.get("long_context")
+            if isinstance(long_context, dict):
+                threshold = _num(long_context.get("threshold_tokens"))
+                tier_rates = Filter._llm_prices_rates(long_context)
+                if threshold and math.isfinite(threshold) and threshold > 0 and tier_rates:
+                    rates["long_context"] = {"threshold": threshold, "rates": tier_rates}
+            table[f"{provider}/{row['model'].lower()}"] = rates
+            aliases = row.get("aliases")
+            names = [row["model"], *(aliases if isinstance(aliases, list) else [])]
+            for name in names:
+                if not isinstance(name, str) or not name:
+                    continue
+                mid = name.lower()
+                table.setdefault(f"{provider}/{mid}", rates)
+                if mid in bare and bare[mid] is not rates:
+                    bare[mid] = None  # same bare ID sold by multiple providers: avoid guessing
+                else:
+                    bare[mid] = rates
+        for mid, price in bare.items():
+            if price is not None:
+                table.setdefault(mid, price)
+        return table, providers
+
+    @staticmethod
+    def _llm_prices_rates(row: dict[str, Any]) -> dict[str, Any] | None:
+        writes = row.get("cache_write")
+        rates = Filter._price_entry({**row, "cache_write": writes.get("5m") if isinstance(writes, dict) else None})
+        if rates is None or any(not math.isfinite(rate) or rate < 0 for rate in rates.values()):
+            return None
+        return rates
+
+    async def _llm_prices_map(self) -> tuple[dict[str, Any], set[str]]:
+        key = os.environ.get("LLM_PRICES_KEY", "").strip()
+        if not key or not _AIOHTTP_AVAILABLE:
+            return {}, set()
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        now = time.time()
+        if _llm_prices_cache.get("key_hash") == key_hash and _llm_prices_cache.get("expiry", 0) > now:
+            return _llm_prices_cache["map"], _llm_prices_cache["providers"]
+        result: tuple[dict[str, Any], set[str]] = ({}, set())
+        try:
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session,
+                session.get(
+                    "https://prices.tensorust.com/v1/prices",
+                    headers={"Authorization": f"Bearer {key}"},
+                    allow_redirects=False,
+                ) as response,
+            ):
+                if response.status == HTTPStatus.OK:
+                    result = self._parse_llm_prices(await response.json(content_type=None))
+        except Exception:  # noqa: BLE001, S110 - optional lookup; use ordinary sources on network failure
+            pass
+        ttl = 3600 if result[0] else 60
+        if not result[0] and _llm_prices_cache.get("key_hash") == key_hash:
+            result = (_llm_prices_cache["map"], _llm_prices_cache["providers"])
+        _llm_prices_cache.update(map=result[0], providers=result[1], key_hash=key_hash, expiry=now + ttl)
+        return result
 
     def _price_map_table(self) -> dict[str, Any]:
         """Parse the user's price_map valve into {model-substring(lower) -> price dict}. Non-fatal."""

@@ -403,7 +403,7 @@ wheels = [
 
 [[package]]
 name = "openwebui-token-usage-display"
-version = "2.11.1"
+version = "2.12.0"
 source = { virtual = "." }
 
 [package.dev-dependencies]

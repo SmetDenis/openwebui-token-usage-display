@@ -3647,6 +3647,96 @@ def test_modelsdev_prices_map_returns_cached_value_without_refetch(
     assert result is cached
 
 
+def test_live_catalog_is_opt_in_provider_aware_and_cached(
+    usage_display_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = usage_display_module
+    f = mod.Filter()
+    assert f.valves.fetch_prices_from_llm_prices is False
+    f.valves.fetch_prices_from_llm_prices = True
+    monkeypatch.setenv("LLM_PRICES_KEY", "lpp_live_test")
+    monkeypatch.setattr(mod, "_llm_prices_cache", {"map": {}, "providers": set(), "expiry": 0, "key_hash": ""})
+    url = "https://prices.tensorust.com/v1/prices"
+    rows = {
+        "unit": "USD per 1M tokens",
+        "models": [
+            {"provider": "openai", "model": "new-chat", "input": 2, "output": 4, "cache_read": 0.5},
+            {"provider": "groq", "model": "new-chat", "input": 1, "output": 2},
+        ],
+    }
+    install_fake_aiohttp(monkeypatch, mod, {url: rows})
+    price, provenance = run_async(f._resolve_price("openai/new-chat"))
+    assert price == {"input": 2, "output": 4, "cache_read": 0.5}
+    assert provenance["source"] == "llm-prices-live"
+    table, providers = run_async(f._llm_prices_map())
+    assert mod.Filter._llm_prices_key(table, providers, "new-chat") is None
+    assert mod.Filter._llm_prices_key(table, providers, "ollama/new-chat") is None
+    f.valves.price_map = '{"new-chat":{"input":9,"output":9}}'
+    assert run_async(f._resolve_price("openai/new-chat"))[1]["source"] == "price_map"
+
+
+def test_live_catalog_missing_key_or_network_failure_falls_back(
+    usage_display_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = usage_display_module
+    f = mod.Filter()
+    f.valves.fetch_prices_from_llm_prices = True
+    monkeypatch.delenv("LLM_PRICES_KEY", raising=False)
+    assert run_async(f._llm_prices_map()) == ({}, set())
+    monkeypatch.setenv("LLM_PRICES_KEY", "lpp_live_other")
+    monkeypatch.setattr(mod, "_llm_prices_cache", {"map": {}, "providers": set(), "expiry": 0, "key_hash": ""})
+    install_fake_aiohttp(monkeypatch, mod, session_error=RuntimeError("offline"))
+    assert run_async(f._llm_prices_map()) == ({}, set())
+
+
+def test_missing_cloud_estimate_shows_admin_settings_hint_once(usage_display_module: ModuleType) -> None:
+    mod = usage_display_module
+    f = mod.Filter()
+    f.valves.cost_mode = "estimate"
+    f.valves.fetch_prices_from_modelsdev = False
+    body = make_body([make_message("answer", usage=make_usage())], model="openai/missing-cloud-model")
+    emitter = CapturingEmitter()
+    run_async(f.outlet(body, __event_emitter__=emitter, __user__={"role": "user"}))
+    assert "Cost unavailable" not in emitter.statuses()[0]["data"]["description"]
+    emitter = CapturingEmitter()
+    run_async(f.outlet(body, __event_emitter__=emitter, __user__=_ADMIN))
+    assert "hourly catalog in Functions settings" in emitter.statuses()[0]["data"]["description"]
+    emitter = CapturingEmitter()
+    run_async(f.outlet(body, __event_emitter__=emitter, __user__=_ADMIN))
+    assert "Cost unavailable" not in emitter.statuses()[0]["data"]["description"]
+
+
+def test_live_catalog_parses_long_context_and_ignores_invalid_rows(usage_display_module: ModuleType) -> None:
+    f = usage_display_module.Filter()
+    rows = [
+        None,
+        {"provider": "openai", "model": "retired", "status": "retired", "input": 1, "output": 2},
+        {"provider": "openai", "model": "invalid", "input": -1, "output": 2},
+        {
+            "provider": "anthropic",
+            "model": "large",
+            "aliases": [None, "alias"],
+            "input": 1,
+            "output": 2,
+            "long_context": {"threshold_tokens": 100, "input": 2, "output": 4, "cache_write": {"5m": 3}},
+        },
+    ]
+    assert f._parse_llm_prices({}) == ({}, set())
+    assert f._parse_llm_prices({"unit": "USD per 1M tokens"}) == ({}, set())
+    table, providers = f._parse_llm_prices({"unit": "USD per 1M tokens", "models": rows})
+    key = f._llm_prices_key(table, providers, "prefix/anthropic/alias")
+    assert key == "anthropic/alias"
+    price = table[key]
+    assert f._estimate_cost({"input": 101, "output": 10, "cached": 0, "cache_write": 0}, price) == pytest.approx(
+        242 / 1e6
+    )
+    assert f._estimate_cost({"input": 100, "output": 10, "cached": 0, "cache_write": 0}, price) == pytest.approx(
+        120 / 1e6
+    )
+    assert f._llm_prices_key(table, providers, "openai/retired") is None
+    assert f._llm_prices_key(table, providers, "openai/invalid") is None
+
+
 def test_modelsdev_prices_map_aiohttp_unavailable_returns_empty(
     usage_display_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format loosely foll
 [Keep a Changelog](https://keepachangelog.com/). The authoritative version is the
 `version:` field in the `usage_display.py` docstring.
 
+## [2.12.0]
+
+- Optional hourly llm-prices catalog for provider-specific cost estimates with cache and long-context rates. Enable the admin valve and configure `LLM_PRICES_KEY` on the server. Provider-reported costs and manual prices take precedence. When an explicitly qualified cloud model has no estimate, an administrator sees a one-time settings hint.
+- Refresh the built-in price table from models.dev for December, including GPT-6.2/6.3 and updated Gemini prices. Update context-window families for Mistral 5, MiniMax M4 and GLM-5.4.
+
 ## [2.11.1]
 
 The truncation marker now works for Responses API streams on Open WebUI 0.13.1+. No metric or valve changed.
