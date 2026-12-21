@@ -10,6 +10,7 @@ import datetime as dt
 import json
 from typing import TYPE_CHECKING, Any
 
+import llm_prices
 import pytest
 
 if TYPE_CHECKING:
@@ -143,3 +144,48 @@ def test_the_shipped_price_table_has_what_the_plugin_reads(usage_display_module:
         assert set(rates) <= set(usage_display_module._PRICE_FIELDS)
         assert isinstance(rates["input"], float)
         assert isinstance(rates["output"], float)
+
+
+def test_provider_table_matches_locked_snapshot(
+    refresh_tables_module: ModuleType, usage_display_module: ModuleType
+) -> None:
+    rows = refresh_tables_module.provider_prices()
+    assert rows == usage_display_module._PROVIDER_PRICES
+    assert rows
+    for key, values in rows.items():
+        assert "/" in key
+        assert key == key.lower()
+        rates = usage_display_module.Filter._bundled_price(values)
+        assert rates["input"] >= 0
+        assert rates["output"] >= 0
+        if "long_context" in rates:
+            assert rates["long_context"]["threshold"] > 0
+
+
+def test_bundled_costs_match_the_sdk_for_supported_standard_text_usage(usage_display_module: ModuleType) -> None:
+    """Check the decoded per-million units, cache fields and both sides of each tier boundary."""
+    plugin = usage_display_module.Filter
+    rows = usage_display_module._PROVIDER_PRICES
+    for row in llm_prices.all_prices():
+        key = f"{row.provider}/{row.model}".lower()
+        if row.status != "listed" or row.input is None or row.output is None:
+            continue
+        rates = plugin._bundled_price(rows[key])
+        cases = [(100_000, 0, 0)]
+        if row.cache_read is not None:
+            cases.append((50_000, 50_000, 0))
+        if "5m" in row.cache_write:
+            cases.append((50_000, 0, 50_000))
+        if row.long_context:
+            threshold = row.long_context.threshold_tokens
+            cases.extend([(threshold, 0, 0), (threshold + 1, 0, 0)])
+            if row.long_context.cache_read is not None:
+                cases.append((threshold, 1, 0))
+            if "5m" in row.long_context.cache_write:
+                cases.append((threshold, 0, 1))
+        for fresh, cached, writes in cases:
+            usage = llm_prices.Usage(input=fresh, output=2_000, cache_read=cached, cache_write_5m=writes)
+            expected = row.cost_usage(usage, exact=True)
+            assert expected is not None
+            tokens = {"fresh_input": fresh, "output": 2_000, "cached": cached, "cache_write": writes}
+            assert plugin._estimate_cost(tokens, rates) == pytest.approx(float(expected.total), abs=1e-12), key

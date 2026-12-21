@@ -3,9 +3,9 @@ title: Token Usage & Cost Display
 author: smetdenis
 author_url: https://github.com/SmetDenis
 git_url: https://github.com/SmetDenis/openwebui-token-usage-display.git
-version: 2.11.1
+version: 2.12.0
 license: MIT
-description: Shows token counts (input/output/total, running chat token total, reasoning, cached, audio), generation time, tokens/sec, native prefill tokens/sec, context-window utilization, a truncation marker when a response hits its output-token limit, message/chat cost and (opt-in) the remaining OpenRouter account balance below each AI response. The metric order, separator, icon style (emoji/simple/off), compact number format and a cost-display threshold are admin-configurable. Reads OWUI-normalized usage across providers (OpenAI Chat & Responses API, Anthropic, Gemini, Ollama, llama.cpp), falls back to tiktoken. Cost is native when the provider/proxy reports it (OpenRouter/LiteLLM), or optionally estimated from models.dev prices. Context sizes come first from the live window of a llama-swap / llama.cpp router reached through the model's own OWUI connection, then from what the serving backend lists for the model (llama.cpp, llama-swap, vLLM), then from an opt-in llama.cpp/llama-swap probe, an optional live models.dev fetch and a built-in table (seeded from models.dev). Workspace/custom ("agent") models resolve context and cost via their base model. Works on Open WebUI 0.9.0+ (built around the 0.10.x structured-output/normalized-usage model; degrades gracefully on 0.9.x). tiktoken is optional (soft import). With debug_mode, the diagnostic payload also carries the selected model/provider (sanitized, safe to share), a full cost breakdown with price provenance (incl. the provider's own cost_details when present), a web-search-usage hint, context-window provenance, and a valves snapshot.
+description: Shows token counts (input/output/total, running chat token total, reasoning, cached, audio), generation time, tokens/sec, native prefill tokens/sec, context-window utilization, a truncation marker when a response hits its output-token limit, message/chat cost and (opt-in) the remaining OpenRouter account balance below each AI response. The metric order, separator, icon style (emoji/simple/off), compact number format and a cost-display threshold are admin-configurable. Reads OWUI-normalized usage across providers (OpenAI Chat & Responses API, Anthropic, Gemini, Ollama, llama.cpp), falls back to tiktoken. Cost is native when the provider/proxy reports it (OpenRouter/LiteLLM), or optionally estimated from llm-prices and models.dev. Context sizes come first from the live window of a llama-swap / llama.cpp router reached through the model's own OWUI connection, then from what the serving backend lists for the model (llama.cpp, llama-swap, vLLM), then from an opt-in llama.cpp/llama-swap probe, an optional live models.dev fetch and a built-in table (seeded from models.dev). Workspace/custom ("agent") models resolve context and cost via their base model. Works on Open WebUI 0.9.0+ (built around the 0.10.x structured-output/normalized-usage model; degrades gracefully on 0.9.x). tiktoken is optional (soft import). With debug_mode, the diagnostic payload also carries the selected model/provider (sanitized, safe to share), a full cost breakdown with price provenance (incl. the provider's own cost_details when present), a web-search-usage hint, context-window provenance, and a valves snapshot.
 required_open_webui_version: 0.9.0
 """  # noqa: D205, D212, D415, E501 - OWUI frontmatter: first line must be bare quotes, one `key: value` per line
 
@@ -122,11 +122,14 @@ except Exception:  # noqa: BLE001  # pragma: no cover - same load-must-not-fail 
     aiohttp = None
     _AIOHTTP_AVAILABLE = False
 
+import hashlib
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
@@ -150,8 +153,11 @@ _modelsdev_cache: dict[str, Any] = {"map": None, "expiry": 0.0, "status": "not_f
 # Cached models.dev price map (id -> {input,output,cache_read,cache_write} USD/1M), same shape as above.
 _modelsdev_prices_cache: dict[str, Any] = {"map": None, "expiry": 0.0, "status": "not_fetched", "fetched_at": None}
 
+# Optional provider-specific live catalog; scoped to the configured credential's hash.
+_llm_prices_cache: dict[str, Any] = {"map": {}, "providers": set(), "expiry": 0.0, "key_hash": ""}
+
 # Static context-window table — offline default, seeded from models.dev (2026-07), refreshed before every
-# release from the report of scripts/refresh_tables.py (last: 2026-11). Hand-written on purpose: family keys
+# release from the report of scripts/refresh_tables.py (last: 2026-12). Hand-written on purpose: family keys
 # keep older and future members covered. Matched as a case-insensitive substring of the model id; the
 # LONGEST matching key wins, so specific keys (gpt-4o) override generic ones (gpt-4). Enable the
 # `fetch_context_from_modelsdev` valve for always-current sizes across every model.
@@ -187,6 +193,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "claude-fable-5": 1000000,
     "claude": 200000,
     # --- Google Gemini (3.x is the current generation) ---
+    "deep-research-max-preview": 1048576,
+    "deep-research-preview": 1048576,
     "gemini-3.5": 1048576,
     "gemini-3.1": 1048576,
     "gemini-3": 1048576,
@@ -218,6 +226,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "grok": 256000,
     # --- Mistral ---
     "mistral-large-4": 1048576,
+    "mistral-large-latest": 1048576,
+    "mistral-5-": 1048576,
     "mistral-large": 262144,
     "mistral-medium": 262144,
     "mistral-small": 262144,
@@ -258,6 +268,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "kimi-k2": 262144,
     "kimi": 200000,
     # --- Zhipu GLM ---
+    "glm-5.4": 1000000,
+    "glm-5-4": 1048576,
     "glm-5.3": 1000000,
     "glm-5-3": 1048576,  # Mistral's id for it (zai-glm-5-3)
     "glm-5.2": 1000000,
@@ -270,6 +282,7 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "glm-4.5": 131072,
     "glm": 131072,
     # --- MiniMax ---
+    "minimax-m4": 1000000,
     "minimax-m3": 1000000,
     "minimax": 204800,
     # --- Cohere Command ---
@@ -282,7 +295,7 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
 }
 
 # Static price table — offline fallback for cost estimation in `estimate` mode (USD per 1M tokens), used
-# only when the price_map valve and live models.dev have no price. Matched by the exact model id, else the
+# only when the manual, provider and live models.dev tables have no price. Matched by the exact model id, else the
 # id without a provider prefix (_price_key) — never by substring: a related id (deepseek-v4-1-flash vs
 # deepseek-v4) is a different tariff, so an unknown model gets no price instead of a wrong one (issue #49).
 # Generated by scripts/refresh_tables.py from models.dev before every release; never edit by hand. It holds
@@ -291,60 +304,654 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
 # or price_map. Rates are models.dev's base tier (long-context tiers are not modelled) and its own
 # cache_read/cache_write fields; an id several vendors list keeps the first vendor's price.
 # BEGIN generated static prices
-# models.dev https://models.dev/api.json of 2026-11-12: 42 models released on or after 2026-07-12.
+# models.dev https://models.dev/api.json of 2026-12-21: 55 models released on or after 2026-08-21.
 _STATIC_PRICES: dict[str, dict[str, float]] = {
     # --- openai ---
     "gpt-6-astra": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
+    "gpt-6-astra-healthcare": {"input": 10.0, "output": 50.0, "cache_read": 1.0},
     "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
+    "gpt-6-luna-healthcare": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "gpt-6-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
     "gpt-6.1-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.1-sol-healthcare": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
     "gpt-6.1-terra": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
-    "gpt-daybreak-blue-latest": {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0},
-    "gpt-daybreak-red-latest": {"input": 12.5, "output": 75.0, "cache_read": 1.25, "cache_write": 15.625},
+    "gpt-6.1-terra-healthcare": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.2-astra-healthcare": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.2-sol-healthcare": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.3-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.3-astra-healthcare": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
     # --- anthropic ---
     "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_write": 12.5},
     "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.2, "cache_write": 10.0},
     "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
-    "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0},
+    "claude-opus-5-6": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0},
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
     # --- google ---
-    "gemini-3.5-flash-lite": {"input": 0.3, "output": 2.5, "cache_read": 0.03},
-    "gemini-3.6-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-3.7-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-4-argon": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
-    "gemini-4-carbon": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
-    "gemini-flash-latest": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-flash-lite-latest": {"input": 0.3, "output": 2.5, "cache_read": 0.03},
+    "gemini-3.8-flash": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+    "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+    "gemini-4-hydrogen": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
+    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15},
+    "gemini-flash-latest": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+    "gemini-helium": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
     # --- deepseek ---
     "deepseek-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
-    "deepseek-v4-pro": {"input": 0.66, "output": 1.98, "cache_read": 0.022},
     # --- xai ---
-    "grok-4.6": {"input": 2.0, "output": 6.0, "cache_read": 0.5},
     "grok-4.7": {"input": 2.0, "output": 6.0, "cache_read": 0.5},
     # --- moonshotai ---
-    "kimi-k3": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.0},
     "kimi-k3.1-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.0},
     "kimi-k3.1-pro-highspeed": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
     # --- zai ---
-    "glm-5.3": {"input": 1.4, "output": 4.4, "cache_read": 0.26},
     "glm-5.3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
     "glm-5.3-flashx": {"input": 0.37, "output": 1.25, "cache_read": 0.075},
+    "glm-5.3-flashx-legal": {"input": 0.37, "output": 1.25, "cache_read": 0.075},
+    "glm-5.4": {"input": 1.4, "output": 4.4, "cache_read": 0.26},
     # --- minimax ---
     "minimax-m3.1-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.015},
+    "minimax-m4": {"input": 0.8, "output": 3.1, "cache_read": 0.05},
+    "minimax-m4-highspeed": {"input": 1.6, "output": 6.2, "cache_read": 0.1},
     # --- mistral ---
     "deepseek-v4-1-flash-1017": {"input": 0.3, "output": 1.2, "cache_read": 0.007},
+    "mistral-5-flash": {"input": 0.21, "output": 0.6, "cache_read": 0.025},
+    "mistral-5-nano": {"input": 0.105, "output": 0.3, "cache_read": 0.0125},
     "mistral-large-4": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
-    "mistral-large-4-0-8": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
-    "zai-glm-5-3": {"input": 1.4, "output": 4.4, "cache_read": 0.14},
+    "mistral-large-latest": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
     "zai-glm-5-3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
+    "zai-glm-5-4": {"input": 1.4, "output": 4.4, "cache_read": 0.18},
     # --- alibaba ---
-    "deepseek-v4-flash-0731": {"input": 0.44, "output": 1.32, "cache_read": 0.088},
-    "qwen3.7-flash": {"input": 0.03, "output": 0.13, "cache_read": 0.006, "cache_write": 0.0375},
-    "qwen3.8-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016, "cache_write": 0.2},
-    "qwen3.8-max": {"input": 2.0, "output": 6.0, "cache_read": 0.25, "cache_write": 2.5},
+    "deepseek-v4.1-flash-1214": {"input": 0.3, "output": 1.2, "cache_read": 0.006},
+    "kimi-k3.1-pro-prime": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+    "mindlab/macaron-v1.1-coding-venti": {"input": 1.19, "output": 3.74, "cache_read": 0.22, "cache_write": 0.22},
+    "mindlab/macaron-v1.1-venti": {"input": 1.19, "output": 3.74, "cache_read": 0.22, "cache_write": 0.22},
+    "mindlab/macaron-v1.1-venti-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 0.1},
+    "qwen3.8-flash": {"input": 0.113, "output": 0.382, "cache_read": 0.014, "cache_write": 0.177},
     "qwen3.8-omni-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016},
+    "qwen4-35b-a3b": {"input": 0.06, "output": 0.36, "cache_read": 0.003, "cache_write": 0.075},
+    "qwen4-max": {"input": 1.413, "output": 4.24, "cache_read": 0.071, "cache_write": 1.767},
+}
+
+# llm-prices 1.13.2 (2026-12-16), 575 provider/model IDs.
+# sha256:0cc437e5668827cbcf2a4f1436a2d112173bf54fcad9c3ccdbd31743d8380cee
+# USD per 1M: input, output, cache read, 5m cache write. Optional: threshold, then the same four rates.
+_PROVIDER_PRICES: dict[str, tuple[float | None, ...]] = {
+    "anthropic/claude-fable-5": (10.0, 50.0, 1.0, 12.5),
+    "anthropic/claude-fable-5-1": (10.0, 50.0, 0.25, 12.5),
+    "anthropic/claude-fable-5-2": (8.0, 40.0, 0.2, 10.0),
+    "anthropic/claude-haiku-4-5": (1.0, 5.0, 0.1, 1.25),
+    "anthropic/claude-haiku-5-5": (0.1, 0.5, 0.01, 0.125, 100000, 0.5, 2.5, 0.05, 0.625),
+    "anthropic/claude-opus-4-5": (5.0, 25.0, 0.5, 6.25),
+    "anthropic/claude-opus-4-6": (5.0, 25.0, 0.5, 6.25),
+    "anthropic/claude-opus-4-7": (5.0, 25.0, 0.5, 6.25),
+    "anthropic/claude-opus-4-8": (5.0, 25.0, 0.5, 6.25),
+    "anthropic/claude-opus-5": (5.0, 25.0, 0.5, 6.25),
+    "anthropic/claude-opus-5-5": (4.0, 20.0, 0.2, 5.0),
+    "anthropic/claude-sonnet-4-6": (3.0, 15.0, 0.3, 3.75),
+    "anthropic/claude-sonnet-5": (2.0, 10.0, 0.2, 2.5),
+    "anthropic/claude-sonnet-5-5": (2.0, 10.0, 0.1, 2.5),
+    "bedrock/amazon.ergo-1.0": (1.1, 3.3, 0.033, None),
+    "bedrock/amazon.nova-2-lite-v1:0": (0.33, 2.75, 0.0825, None),
+    "bedrock/amazon.nova-lite-v1:0": (0.06, 0.24, 0.015, None),
+    "bedrock/amazon.nova-micro-v1:0": (0.035, 0.14, 0.00875, None),
+    "bedrock/amazon.nova-pro-v1:0": (0.8, 3.2, 0.2, None),
+    "bedrock/anthropic.claude-fable-5": (11.0, 55.0, 1.1, 13.75),
+    "bedrock/anthropic.claude-fable-5-1": (11.0, 55.0, 0.275, 13.75),
+    "bedrock/anthropic.claude-fable-5-2": (8.8, 44.0, 0.22, 11.0),
+    "bedrock/anthropic.claude-haiku-4-5-20251001-v1:0": (1.1, 5.5, 0.11, 1.375),
+    "bedrock/anthropic.claude-haiku-5-5": (0.11, 0.55, 0.011, 0.1375, 100000, 0.55, 2.75, 0.055, 0.6875),
+    "bedrock/anthropic.claude-opus-4-1-20250805-v1:0": (15.0, 75.0, 1.5, 18.75),
+    "bedrock/anthropic.claude-opus-4-5-20251101-v1:0": (5.5, 27.5, 0.55, 6.875),
+    "bedrock/anthropic.claude-opus-4-6-v1": (5.5, 27.5, 0.55, 6.875),
+    "bedrock/anthropic.claude-opus-4-7": (5.5, 27.5, 0.55, 6.875),
+    "bedrock/anthropic.claude-opus-4-8": (5.5, 27.5, 0.55, 6.875),
+    "bedrock/anthropic.claude-opus-5": (5.5, 27.5, 0.55, 6.875),
+    "bedrock/anthropic.claude-opus-5-5": (4.4, 22.0, 0.22, 5.5),
+    "bedrock/anthropic.claude-sonnet-4-20250514-v1:0": (3.0, 15.0, 0.3, 3.75),
+    "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0": (3.3, 16.5, 0.33, 4.125),
+    "bedrock/anthropic.claude-sonnet-4-6": (3.3, 16.5, 0.33, 4.125),
+    "bedrock/anthropic.claude-sonnet-5": (2.2, 11.0, 0.22, 2.75),
+    "bedrock/anthropic.claude-sonnet-5-5": (2.2, 11.0, 0.11, 2.75),
+    "bedrock/deepseek.r1-v1:0": (1.35, 5.4, None, None),
+    "bedrock/deepseek.v3-v1:0": (0.58, 1.68, None, None),
+    "bedrock/deepseek.v3.2": (0.62, 1.85, None, None),
+    "bedrock/global.anthropic.claude-fable-5": (10.0, 50.0, 1.0, 12.5),
+    "bedrock/global.anthropic.claude-fable-5-1": (10.0, 50.0, 0.25, 12.5),
+    "bedrock/global.anthropic.claude-fable-5-2": (8.0, 40.0, 0.2, 10.0),
+    "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0": (1.0, 5.0, 0.1, 1.25),
+    "bedrock/global.anthropic.claude-haiku-5-5": (0.1, 0.5, 0.01, 0.125, 100000, 0.5, 2.5, 0.05, 0.625),
+    "bedrock/global.anthropic.claude-opus-4-5-20251101-v1:0": (5.0, 25.0, 0.5, 6.25),
+    "bedrock/global.anthropic.claude-opus-4-6-v1": (5.0, 25.0, 0.5, 6.25),
+    "bedrock/global.anthropic.claude-opus-4-7": (5.0, 25.0, 0.5, 6.25),
+    "bedrock/global.anthropic.claude-opus-4-8": (5.0, 25.0, 0.5, 6.25),
+    "bedrock/global.anthropic.claude-opus-5": (5.0, 25.0, 0.5, 6.25),
+    "bedrock/global.anthropic.claude-opus-5-5": (4.0, 20.0, 0.2, 5.0),
+    "bedrock/global.anthropic.claude-sonnet-4-20250514-v1:0": (3.0, 15.0, 0.3, 3.75),
+    "bedrock/global.anthropic.claude-sonnet-4-5-20250929-v1:0": (3.0, 15.0, 0.3, 3.75),
+    "bedrock/global.anthropic.claude-sonnet-4-6": (3.0, 15.0, 0.3, 3.75),
+    "bedrock/global.anthropic.claude-sonnet-5": (2.0, 10.0, 0.2, 2.5),
+    "bedrock/global.anthropic.claude-sonnet-5-5": (2.0, 10.0, 0.1, 2.5),
+    "bedrock/google.gemma-3-12b-it": (0.09, 0.29, None, None),
+    "bedrock/google.gemma-3-27b-it": (0.23, 0.38, None, None),
+    "bedrock/google.gemma-3-4b-it": (0.04, 0.08, None, None),
+    "bedrock/google.gemma-4-26b-a4b": (0.13, 0.4, None, None),
+    "bedrock/google.gemma-4-31b": (0.14, 0.4, None, None),
+    "bedrock/google.gemma-4-e2b": (0.04, 0.08, None, None),
+    "bedrock/meta.llama3-1-70b-instruct-v1:0": (0.72, 0.72, None, None),
+    "bedrock/meta.llama3-1-8b-instruct-v1:0": (0.22, 0.22, None, None),
+    "bedrock/meta.llama3-2-11b-instruct-v1:0": (0.16, 0.16, None, None),
+    "bedrock/meta.llama3-2-1b-instruct-v1:0": (0.1, 0.1, None, None),
+    "bedrock/meta.llama3-2-3b-instruct-v1:0": (0.15, 0.15, None, None),
+    "bedrock/meta.llama3-2-90b-instruct-v1:0": (0.72, 0.72, None, None),
+    "bedrock/meta.llama3-3-70b-instruct-v1:0": (0.72, 0.72, None, None),
+    "bedrock/meta.llama3-70b-instruct-v1:0": (2.65, 3.5, None, None),
+    "bedrock/meta.llama3-8b-instruct-v1:0": (0.3, 0.6, None, None),
+    "bedrock/meta.llama4-maverick-17b-instruct-v1:0": (0.24, 0.97, None, None),
+    "bedrock/meta.llama4-scout-17b-instruct-v1:0": (0.17, 0.66, None, None),
+    "bedrock/minimax.minimax-m2": (0.3, 1.2, None, None),
+    "bedrock/minimax.minimax-m2.1": (0.3, 1.2, None, None),
+    "bedrock/minimax.minimax-m2.5": (0.3, 1.2, None, None),
+    "bedrock/mistral.devstral-2-123b": (0.4, 2.0, None, None),
+    "bedrock/mistral.magistral-small-2509": (0.5, 1.5, None, None),
+    "bedrock/mistral.ministral-3-14b-instruct": (0.2, 0.2, None, None),
+    "bedrock/mistral.ministral-3-3b-instruct": (0.1, 0.1, None, None),
+    "bedrock/mistral.ministral-3-8b-instruct": (0.15, 0.15, None, None),
+    "bedrock/mistral.mistral-7b-instruct-v0:2": (0.15, 0.2, None, None),
+    "bedrock/mistral.mistral-large-2402-v1:0": (4.0, 12.0, None, None),
+    "bedrock/mistral.mistral-large-3-675b-instruct": (0.5, 1.5, None, None),
+    "bedrock/mistral.mistral-small-2402-v1:0": (1.0, 3.0, None, None),
+    "bedrock/mistral.mixtral-8x7b-instruct-v0:1": (0.45, 0.7, None, None),
+    "bedrock/mistral.pixtral-large-2502-v1:0": (2.0, 6.0, None, None),
+    "bedrock/mistral.voxtral-mini-3b-2507": (0.04, 0.04, None, None),
+    "bedrock/mistral.voxtral-small-24b-2507": (0.1, 0.3, None, None),
+    "bedrock/moonshot.kimi-k2-thinking": (0.6, 2.5, None, None),
+    "bedrock/moonshotai.kimi-k2.5": (0.6, 3.0, None, None),
+    "bedrock/moonshotai.kimi-k3": (3.3, 16.5, 0.33, None),
+    "bedrock/nvidia.nemotron-nano-12b-v2": (0.2, 0.6, None, None),
+    "bedrock/nvidia.nemotron-nano-3-30b": (0.06, 0.24, None, None),
+    "bedrock/nvidia.nemotron-nano-9b-v2": (0.06, 0.23, None, None),
+    "bedrock/nvidia.nemotron-super-3-120b": (0.15, 0.65, None, None),
+    "bedrock/openai.gpt-oss-120b-1:0": (0.15, 0.6, None, None),
+    "bedrock/openai.gpt-oss-20b-1:0": (0.07, 0.3, None, None),
+    "bedrock/openai.gpt-oss-safeguard-120b": (0.15, 0.6, None, None),
+    "bedrock/openai.gpt-oss-safeguard-20b": (0.07, 0.2, None, None),
+    "bedrock/qwen.qwen3-235b-a22b-2507-v1:0": (0.22, 0.88, None, None),
+    "bedrock/qwen.qwen3-32b-v1:0": (0.15, 0.6, None, None),
+    "bedrock/qwen.qwen3-coder-30b-a3b-v1:0": (0.15, 0.6, None, None),
+    "bedrock/qwen.qwen3-coder-480b-a35b-v1:0": (0.45, 1.8, None, None),
+    "bedrock/qwen.qwen3-coder-next": (0.5, 1.2, None, None),
+    "bedrock/qwen.qwen3-next-80b-a3b": (0.14, 1.2, None, None),
+    "bedrock/qwen.qwen3-vl-235b-a22b": (0.53, 2.66, None, None),
+    "bedrock/writer.palmyra-vision-7b": (0.15, 0.6, None, None),
+    "bedrock/xai.grok-4.6": (2.2, 6.6, 0.55, None),
+    "bedrock/xai.grok-4.7": (2.2, 6.6, 0.55, None),
+    "bedrock/zai.glm-4.7": (0.6, 2.2, None, None),
+    "bedrock/zai.glm-4.7-flash": (0.07, 0.4, None, None),
+    "bedrock/zai.glm-5": (1.0, 3.2, None, None),
+    "cohere/command-r-plus-08-2024": (2.5, 10.0, None, None),
+    "deepseek/deepseek-flash": (0.3, 1.2, 0.006, None),
+    "deepseek/deepseek-v4-pro": (1.32, 3.96, 0.044, None),
+    "fireworks/accounts/fireworks/models/deepseek-v4p1-flash": (0.3, 1.2, 0.006, None),
+    "fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017": (0.3, 1.2, 0.006, None),
+    "fireworks/accounts/fireworks/models/ember-1": (3.0, 15.0, 0.3, None),
+    "fireworks/accounts/fireworks/models/glm-5p3": (1.4, 4.4, 0.26, None),
+    "fireworks/accounts/fireworks/models/glm-5p3-flash": (0.15, 0.5, 0.03, None),
+    "fireworks/accounts/fireworks/models/gpt-oss-120b": (0.15, 0.6, 0.015, None),
+    "fireworks/accounts/fireworks/models/kimi-k3": (3.0, 15.0, 0.3, None),
+    "fireworks/accounts/fireworks/models/kimi-k3p1-pro": (2.0, 10.0, 0.2, None),
+    "fireworks/accounts/fireworks/models/minimax-m3": (0.3, 1.2, 0.06, None),
+    "fireworks/accounts/fireworks/models/muse-spark-open": (1.25, 4.25, 0.15, None),
+    "fireworks/accounts/fireworks/models/nemotron-3-ultra-nvfp4": (0.6, 2.4, 0.12, None),
+    "fireworks/accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b": (0.05, 0.2, 0.01, None),
+    "fireworks/accounts/fireworks/models/qwen3p8-max": (2.0, 6.0, 0.25, None),
+    "fireworks/accounts/fireworks/models/ultramarine-1-flash-us": (0.15, 0.5, 0.03, None),
+    "google/gemini-2.5-flash-lite": (0.1, 0.4, 0.01, None),
+    "google/gemini-3-flash-preview": (0.5, 3.0, 0.05, None),
+    "google/gemini-3.1-flash-lite": (0.25, 1.5, 0.025, None),
+    "google/gemini-3.1-pro-preview": (2.0, 12.0, 0.2, None, 200000, 4.0, 18.0, 0.4, None),
+    "google/gemini-3.5-flash-lite": (0.3, 2.5, 0.03, None),
+    "google/gemini-3.6-flash": (0.75, 3.75, 0.075, None),
+    "google/gemini-3.8-flash": (0.75, 3.75, 0.075, None),
+    "google/gemini-4-carbon": (4.0, 20.0, 0.2, None),
+    "google/gemini-4-hydrogen": (1.5, 7.5, 0.075, None),
+    "google/gemini-4-neon": (3.0, 15.0, 0.15, None),
+    "groq/meta-llama/llama-prompt-guard-2-22m": (0.03, 0.03, None, None),
+    "groq/meta-llama/llama-prompt-guard-2-86m": (0.04, 0.04, None, None),
+    "groq/openai/gpt-oss-120b": (0.15, 0.6, 0.075, None),
+    "groq/openai/gpt-oss-20b": (0.075, 0.3, 0.0375, None),
+    "groq/openai/gpt-oss-safeguard-20b": (0.075, 0.3, 0.0375, None),
+    "groq/qwen/qwen3.8-27b": (0.8, 4.0, None, None),
+    "mistral/codestral-2508": (0.3, 0.9, 0.03, None),
+    "mistral/deepseek-v4-1-flash-1017": (0.3, 1.2, 0.007, None),
+    "mistral/ministral-14b-2512": (0.2, 0.2, 0.02, None),
+    "mistral/ministral-3b-2512": (0.1, 0.1, 0.01, None),
+    "mistral/ministral-8b-2512": (0.15, 0.15, 0.015, None),
+    "mistral/mistral-large-4": (0.7, 2.1, 0.07, None),
+    "mistral/mistral-small-2603": (0.15, 0.6, 0.015, None),
+    "mistral/zai-glm-5-3": (1.4, 4.4, 0.14, None),
+    "mistral/zai-glm-5-3-flash": (0.15, 0.5, 0.03, None),
+    "openai/chat-latest": (5.0, 30.0, 0.5, None),
+    "openai/gpt-4.1": (2.0, 8.0, 0.5, None),
+    "openai/gpt-4.1-mini": (0.4, 1.6, 0.1, None),
+    "openai/gpt-4o": (2.5, 10.0, 1.25, None),
+    "openai/gpt-4o-mini": (0.15, 0.6, 0.075, None),
+    "openai/gpt-5-search-api": (1.25, 10.0, 0.125, None),
+    "openai/gpt-5.1": (1.25, 10.0, 0.125, None),
+    "openai/gpt-5.2": (1.75, 14.0, 0.175, None),
+    "openai/gpt-5.2-pro": (21.0, 168.0, None, None),
+    "openai/gpt-5.3-codex": (1.75, 14.0, 0.175, None),
+    "openai/gpt-5.4": (2.5, 15.0, 0.25, None, 272000, 5.0, 22.5, 0.5, None),
+    "openai/gpt-5.4-mini": (0.75, 4.5, 0.075, None),
+    "openai/gpt-5.4-nano": (0.2, 1.25, 0.02, None),
+    "openai/gpt-5.4-pro": (30.0, 180.0, None, None, 272000, 60.0, 270.0, None, None),
+    "openai/gpt-5.5": (5.0, 30.0, 0.5, None, 272000, 10.0, 45.0, 1.0, None),
+    "openai/gpt-5.5-cyber-preview": (12.5, 75.0, 1.25, None),
+    "openai/gpt-5.5-pro": (30.0, 180.0, None, None, 272000, 60.0, 270.0, None, None),
+    "openai/gpt-5.6-cyber": (12.5, 75.0, 1.25, None),
+    "openai/gpt-5.6-luna": (0.2, 1.2, 0.02, None, 272000, 0.4, 1.8, 0.04, None),
+    "openai/gpt-5.6-sol": (5.0, 30.0, 0.5, None, 272000, 10.0, 45.0, 1.0, None),
+    "openai/gpt-5.6-terra": (2.0, 12.0, 0.2, None, 272000, 4.0, 18.0, 0.4, None),
+    "openai/gpt-6-astra": (10.0, 50.0, 1.0, None, 272000, 20.0, 75.0, 2.0, None),
+    "openai/gpt-6-astra-healthcare": (10.0, 50.0, 1.0, None, 272000, 20.0, 75.0, 2.0, None),
+    "openai/gpt-6-astra-law": (10.0, 50.0, 1.0, None, 272000, 20.0, 75.0, 2.0, None),
+    "openai/gpt-6-cyber": (20.0, 100.0, 2.0, None, 272000, 40.0, 150.0, 4.0, None),
+    "openai/gpt-6-luna": (0.1, 0.5, 0.01, None, 272000, 0.2, 0.75, 0.02, None),
+    "openai/gpt-6-luna-healthcare": (0.1, 0.5, 0.01, None, 272000, 0.2, 0.75, 0.02, None),
+    "openai/gpt-6-rosalind": (10.0, 50.0, 1.0, None, 272000, 20.0, 75.0, 2.0, None),
+    "openai/gpt-6-sol": (2.0, 10.0, 0.2, None, 272000, 4.0, 15.0, 0.4, None),
+    "openai/gpt-6.1-sol": (2.0, 10.0, 0.1, None, 272000, 4.0, 15.0, 0.2, None),
+    "openai/gpt-6.1-sol-healthcare": (2.0, 10.0, 0.1, None, 272000, 4.0, 15.0, 0.2, None),
+    "openai/gpt-6.1-terra": (1.0, 5.0, 0.05, None, 272000, 2.0, 7.5, 0.1, None),
+    "openai/gpt-6.1-terra-healthcare": (1.0, 5.0, 0.05, None, 272000, 2.0, 7.5, 0.1, None),
+    "openai/gpt-6.2-astra": (8.0, 40.0, 0.4, None, 272000, 16.0, 60.0, 0.8, None),
+    "openai/gpt-6.2-astra-healthcare": (8.0, 40.0, 0.4, None, 272000, 16.0, 60.0, 0.8, None),
+    "openai/gpt-6.2-astra-law": (8.0, 40.0, 0.4, None, 272000, 16.0, 60.0, 0.8, None),
+    "openai/gpt-6.2-sol": (2.0, 10.0, 0.1, None, 272000, 4.0, 15.0, 0.2, None),
+    "openai/gpt-6.2-sol-healthcare": (2.0, 10.0, 0.1, None, 272000, 4.0, 15.0, 0.2, None),
+    "openai/gpt-6.3-astra": (8.0, 40.0, 0.4, None, 272000, 16.0, 60.0, 0.8, None),
+    "openai/gpt-6.3-astra-healthcare": (8.0, 40.0, 0.4, None, 272000, 16.0, 60.0, 0.8, None),
+    "openai/gpt-rosalind-discovery": (5.0, 25.0, 0.5, None),
+    "openai/gpt-rosalind-research": (5.0, 25.0, 0.5, None),
+    "openrouter/aion-labs/aion-2.0": (0.8, 1.6, 0.2, None),
+    "openrouter/aion-labs/aion-3.0": (3.0, 6.0, 0.75, None),
+    "openrouter/aion-labs/aion-3.0-mini": (0.7, 1.4, 0.18, None),
+    "openrouter/aion-labs/aion-3.5": (3.0, 6.0, 0.75, None),
+    "openrouter/aion-labs/aion-3.5-mini": (0.7, 1.4, 0.18, None),
+    "openrouter/aion-labs/aion-rp-llama-3.1-8b": (0.8, 1.6, None, None),
+    "openrouter/amazon/ergo-1.0": (1.0, 3.0, 0.03, None),
+    "openrouter/amazon/nova-2-lite-v1": (0.33, 2.75, None, None),
+    "openrouter/amazon/nova-lite-v1": (0.06, 0.24, None, None),
+    "openrouter/amazon/nova-micro-v1": (0.035, 0.14, None, None),
+    "openrouter/amazon/nova-pro-v1": (0.8, 3.2, None, None),
+    "openrouter/anthropic/claude-fable-5": (10.0, 50.0, 1.0, 12.5),
+    "openrouter/anthropic/claude-fable-5.1": (10.0, 50.0, 0.25, 12.5),
+    "openrouter/anthropic/claude-fable-5.2": (8.0, 40.0, 0.2, 10.0),
+    "openrouter/anthropic/claude-haiku-4.5": (1.0, 5.0, 0.1, 1.25),
+    "openrouter/anthropic/claude-haiku-5.5": (0.1, 0.5, 0.01, 0.125, 99999, 0.5, 2.5, 0.05, 0.625),
+    "openrouter/anthropic/claude-mythos-5": (10.0, 50.0, 1.0, 12.5),
+    "openrouter/anthropic/claude-mythos-5.1": (10.0, 50.0, 0.25, 12.5),
+    "openrouter/anthropic/claude-mythos-5.2": (8.0, 40.0, 0.2, 10.0),
+    "openrouter/anthropic/claude-opus-4.1": (15.0, 75.0, 1.5, 18.75),
+    "openrouter/anthropic/claude-opus-4.5": (5.0, 25.0, 0.5, 6.25),
+    "openrouter/anthropic/claude-opus-4.6": (5.0, 25.0, 0.5, 6.25),
+    "openrouter/anthropic/claude-opus-4.7": (5.0, 25.0, 0.5, 6.25),
+    "openrouter/anthropic/claude-opus-4.8": (5.0, 25.0, 0.5, 6.25),
+    "openrouter/anthropic/claude-opus-5": (5.0, 25.0, 0.5, 6.25),
+    "openrouter/anthropic/claude-opus-5.5": (4.0, 20.0, 0.2, 5.0),
+    "openrouter/anthropic/claude-sonnet-4.5": (3.0, 15.0, 0.3, 3.75),
+    "openrouter/anthropic/claude-sonnet-4.6": (3.0, 15.0, 0.3, 3.75),
+    "openrouter/anthropic/claude-sonnet-5": (2.0, 10.0, 0.2, 2.5),
+    "openrouter/anthropic/claude-sonnet-5.5": (2.0, 10.0, 0.1, 2.5),
+    "openrouter/baidu/ernie-5.5-flash-preview": (0.28, 1.13, 0.028, None),
+    "openrouter/baidu/ernie-light-dt-1.0-intl": (1.13, 3.94, 0.113, None),
+    "openrouter/bytedance-seed/seed-2-1-turbo": (0.5, 2.5, None, None),
+    "openrouter/bytedance-seed/seed-2.0-lite": (0.25, 2.0, None, None, 127999, 0.5, 4.0, None, None),
+    "openrouter/bytedance-seed/seed-2.0-mini": (0.1, 0.4, None, None, 127999, 0.2, 0.8, None, None),
+    "openrouter/bytedance/ui-tars-1.5-7b": (0.1, 0.2, 0.1, None),
+    "openrouter/cognitivecomputations/dolphin-mistral-24b-venice-edition": (0.2, 0.9, None, None),
+    "openrouter/cohere/command-a": (2.5, 10.0, None, None),
+    "openrouter/cohere/command-a-plus": (0.3, 1.5, 0.15, None),
+    "openrouter/cohere/command-r-08-2024": (0.15, 0.6, None, None),
+    "openrouter/cohere/command-r-plus-08-2024": (2.5, 10.0, None, None),
+    "openrouter/cohere/command-r7b-12-2024": (0.0375, 0.15, None, None),
+    "openrouter/deepseek/deepseek-chat": (0.2574, 1.0287, None, None),
+    "openrouter/deepseek/deepseek-chat-v3-0324": (0.25, 1.0, None, None),
+    "openrouter/deepseek/deepseek-chat-v3.1": (0.25, 0.95, 0.13, None),
+    "openrouter/deepseek/deepseek-r1-0528": (0.5, 2.15, 0.35, None),
+    "openrouter/deepseek/deepseek-v3.1-terminus": (0.27, 1.0, None, None),
+    "openrouter/deepseek/deepseek-v3.2": (0.28, 0.42, 0.028, None),
+    "openrouter/deepseek/deepseek-v3.2-exp": (0.27, 0.41, None, None),
+    "openrouter/deepseek/deepseek-v4-flash": (0.09, 0.18, 0.018, None),
+    "openrouter/deepseek/deepseek-v4-flash-0731": (0.06, 0.18, 0.015, None),
+    "openrouter/deepseek/deepseek-v4-flash-vision-exp": (0.2156, 0.6468, 0.00686, None),
+    "openrouter/deepseek/deepseek-v4-pro": (0.79613, 1.5594, 0.2, None),
+    "openrouter/deepseek/deepseek-v4-pro-0813": (1.32, 3.96, 0.044, None),
+    "openrouter/deepseek/deepseek-v4.1-flash": (0.05, 0.48, 0.018, None),
+    "openrouter/deepseek/deepseek-v4.1-flash-1017": (0.045, 0.25, 0.0025, None),
+    "openrouter/deepseek/deepseek-v4.1-flash-1214": (0.036, 0.5, 0.01, None),
+    "openrouter/elorian/glimpse": (0.6, 3.0, 0.06, None),
+    "openrouter/fireworks/ember-1": (3.0, 15.0, 0.3, None),
+    "openrouter/google/gemini-2.5-flash-image": (0.3, 2.5, 0.03, None),
+    "openrouter/google/gemini-2.5-flash-lite": (0.1, 0.4, 0.01, None),
+    "openrouter/google/gemini-2.5-pro-preview": (1.25, 10.0, 0.125, None, 199999, 2.5, 15.0, 0.25, None),
+    "openrouter/google/gemini-3-flash-preview": (0.5, 3.0, 0.05, None),
+    "openrouter/google/gemini-3-pro-image": (2.0, 12.0, 0.2, None),
+    "openrouter/google/gemini-3-pro-image-preview": (2.0, 12.0, 0.2, None),
+    "openrouter/google/gemini-3.1-flash-image": (0.5, 3.0, None, None),
+    "openrouter/google/gemini-3.1-flash-image-preview": (0.5, 3.0, None, None),
+    "openrouter/google/gemini-3.1-flash-lite": (0.25, 1.5, 0.025, None),
+    "openrouter/google/gemini-3.1-flash-lite-image": (0.25, 1.5, None, None),
+    "openrouter/google/gemini-3.1-flash-lite-preview": (0.25, 1.5, 0.025, None),
+    "openrouter/google/gemini-3.1-pro-preview": (2.0, 12.0, 0.2, None, 199999, 4.0, 18.0, 0.4, None),
+    "openrouter/google/gemini-3.1-pro-preview-customtools": (2.0, 12.0, 0.2, None, 199999, 4.0, 18.0, 0.4, None),
+    "openrouter/google/gemini-3.5-flash": (1.5, 9.0, 0.15, None),
+    "openrouter/google/gemini-3.5-flash-lite": (0.3, 2.5, 0.03, None),
+    "openrouter/google/gemini-3.6-flash": (0.75, 3.75, 0.075, None),
+    "openrouter/google/gemini-3.7-flash": (0.75, 3.75, 0.075, None),
+    "openrouter/google/gemini-3.8-flash": (0.825, 4.125, 0.0825, None),
+    "openrouter/google/gemini-4-argon": (4.0, 20.0, 0.2, None),
+    "openrouter/google/gemini-4-carbon": (4.0, 20.0, 0.2, None),
+    "openrouter/google/gemini-4-hydrogen": (1.5, 7.5, 0.075, None),
+    "openrouter/google/gemini-4-neon": (3.0, 15.0, 0.15, None),
+    "openrouter/google/gemini-nano-banana-2.1": (1.5, 7.5, None, None),
+    "openrouter/google/gemini-nano-banana-3": (1.5, 7.5, None, None),
+    "openrouter/google/gemini-omni-1.1-flash": (1.5, 9.0, None, None),
+    "openrouter/google/gemini-omni-1.2-flash": (1.5, 9.0, None, None),
+    "openrouter/google/gemma-2-27b-it": (0.65, 0.65, None, None),
+    "openrouter/google/gemma-3-12b-it": (0.05, 0.15, None, None),
+    "openrouter/google/gemma-3-27b-it": (0.08, 0.16, None, None),
+    "openrouter/google/gemma-3-4b-it": (0.05, 0.1, None, None),
+    "openrouter/google/gemma-4-26b-a4b-it": (0.09, 0.27, 0.045, None),
+    "openrouter/google/gemma-4-31b-it": (0.2, 0.4, None, None),
+    "openrouter/gryphe/mythomax-l2-13b": (0.08, 0.11, None, None),
+    "openrouter/ibm-granite/granite-4.2-8b": (0.06, 0.15, 0.015, None),
+    "openrouter/inclusionai/ling-3.0-flash": (0.021, 0.063, 0.0042, None),
+    "openrouter/inclusionai/ling-3.1-flash": (0.075, 0.225, 0.015, None),
+    "openrouter/inclusionai/ling-3.2-air": (0.5, 1.0, 0.05, None),
+    "openrouter/inclusionai/ling-3.2-flash": (0.3, 0.9, 0.06, None),
+    "openrouter/inclusionai/lingsante-3.1-air-vl": (0.12, 0.36, 0.024, None),
+    "openrouter/inference-net/schematron-v2-small": (0.05, 0.23, 0.05, None),
+    "openrouter/inference-net/schematron-v2-turbo": (0.03, 0.15, 0.03, None),
+    "openrouter/juice/juice-1": (4.0, 22.0, None, None),
+    "openrouter/kt/midm-k-3.0-pro": (0.2, 0.8, 0.04, None),
+    "openrouter/liquid/lfm-2.5-24b-a2b": (0.05, 0.7, 0.025, None),
+    "openrouter/liquid/lfm-3-1.7b": (0.08, 0.2, 0.02, None),
+    "openrouter/meta-llama/llama-3.1-70b-instruct": (0.72, 0.72, None, None),
+    "openrouter/meta-llama/llama-3.1-8b-instruct": (0.05, 0.08, 0.025, None),
+    "openrouter/meta-llama/llama-3.2-3b-instruct": (0.05, 0.33, None, None),
+    "openrouter/meta-llama/llama-3.3-70b-instruct": (0.59, 0.79, 0.295, None),
+    "openrouter/meta-llama/llama-4-maverick": (0.35, 1.0, 0.17, None),
+    "openrouter/meta-llama/llama-4-scout": (0.1, 0.3, None, None),
+    "openrouter/meta-llama/llama-guard-4-12b": (0.18, 0.18, None, None),
+    "openrouter/meta/muse-ember": (0.1, 0.5, 0.004, None),
+    "openrouter/meta/muse-ember-1.1": (0.07, 0.35, 0.002, None),
+    "openrouter/meta/muse-glimmer-30b": (0.13, 0.9, 0.02, None),
+    "openrouter/meta/muse-spark-1.1": (1.25, 4.25, 0.15, None),
+    "openrouter/meta/muse-spark-1.2": (1.25, 4.25, 0.15, None),
+    "openrouter/meta/muse-spark-1.2-contributor": (0.1, 0.2, 0.002, None),
+    "openrouter/meta/muse-spark-1.3": (1.25, 4.25, 0.15, None),
+    "openrouter/meta/muse-spark-1.3-contributor": (0.1, 0.2, 0.002, None),
+    "openrouter/meta/muse-spark-open": (1.25, 4.25, 0.15, None),
+    "openrouter/meta/muse-wonder": (4.0, 20.0, 0.2, None),
+    "openrouter/microsoft/phi-4": (0.07, 0.14, None, None),
+    "openrouter/minimax/minimax-m2.5": (0.3, 1.2, 0.06, None),
+    "openrouter/minimax/minimax-m2.7": (0.6, 1.8, None, None),
+    "openrouter/minimax/minimax-m3": (0.3, 1.2, 0.06, None),
+    "openrouter/minimax/minimax-m3.1-flash": (0.075, 0.3, 0.0075, None),
+    "openrouter/minimax/minimax-m4": (0.8, 3.1, 0.05, None),
+    "openrouter/mistralai/codestral-2508": (0.3, 0.9, 0.03, None),
+    "openrouter/mistralai/ministral-14b-2512": (0.2, 0.2, 0.02, None),
+    "openrouter/mistralai/ministral-3b-2512": (0.1, 0.1, 0.01, None),
+    "openrouter/mistralai/ministral-8b-2512": (0.15, 0.15, 0.015, None),
+    "openrouter/mistralai/mistral-large-2512": (0.5, 1.5, 0.05, None),
+    "openrouter/mistralai/mistral-large-4-0": (0.7, 2.1, 0.07, None),
+    "openrouter/mistralai/mistral-medium-3-5": (1.5, 7.5, None, None),
+    "openrouter/mistralai/mistral-nemo": (0.029, 0.03, None, None),
+    "openrouter/mistralai/mistral-small-24b-instruct-2501": (0.05, 0.08, None, None),
+    "openrouter/mistralai/mistral-small-2603": (0.15, 0.6, 0.015, None),
+    "openrouter/mistralai/mistral-small-3.1-24b-instruct": (0.351, 0.555, None, None),
+    "openrouter/mistralai/mistral-small-3.2-24b-instruct": (0.075, 0.2, None, None),
+    "openrouter/mistralai/pixtral-large-2502": (2.0, 6.0, None, None),
+    "openrouter/mistralai/voxtral-small-24b-2507": (0.1, 0.3, 0.01, None),
+    "openrouter/moonshotai/kimi-k2.5": (0.5, 2.5, 0.15, None),
+    "openrouter/moonshotai/kimi-k2.6": (0.65, 3.41, 0.15, None),
+    "openrouter/moonshotai/kimi-k2.7-code": (0.63, 3.5, 0.15, None),
+    "openrouter/moonshotai/kimi-k3": (0.192, 15.9, 0.182, None),
+    "openrouter/moonshotai/kimi-k3.1-pro": (0.21, 8.1, 0.18, None),
+    "openrouter/morph/morph-v3-fast": (0.8, 1.2, None, None),
+    "openrouter/morph/morph-v3-large": (0.9, 1.9, None, None),
+    "openrouter/motif-technologies/motif-3": (0.3, 1.2, 0.06, None),
+    "openrouter/nousresearch/hermes-4-405b": (1.0, 3.0, 0.2, None),
+    "openrouter/nvidia/nemotron-3-nano-30b-a3b": (0.06, 0.24, 0.012, None),
+    "openrouter/nvidia/nemotron-3-super-120b-a12b": (0.075, 0.4, None, None),
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b": (0.5, 2.2, 0.1, None),
+    "openrouter/nvidia/nemotron-3.5-lightning": (0.03, 0.15, 0.006, None),
+    "openrouter/nvidia/nemotron-3.5-super-vl": (0.15, 0.47, 0.02, None),
+    "openrouter/openai/gpt-4.1": (2.0, 8.0, 0.5, None),
+    "openrouter/openai/gpt-4.1-mini": (0.4, 1.6, 0.1, None),
+    "openrouter/openai/gpt-4.1-nano": (0.1, 0.4, 0.03, None),
+    "openrouter/openai/gpt-4o": (2.5, 10.0, 1.25, None),
+    "openrouter/openai/gpt-4o-2024-05-13": (5.0, 15.0, None, None),
+    "openrouter/openai/gpt-4o-2024-08-06": (2.5, 10.0, 1.25, None),
+    "openrouter/openai/gpt-4o-2024-11-20": (2.5, 10.0, 1.25, None),
+    "openrouter/openai/gpt-4o-mini": (0.15, 0.6, 0.075, None),
+    "openrouter/openai/gpt-4o-mini-2024-07-18": (0.15, 0.6, 0.075, None),
+    "openrouter/openai/gpt-5": (1.25, 10.0, 0.125, None),
+    "openrouter/openai/gpt-5-mini": (0.25, 2.0, 0.03, None),
+    "openrouter/openai/gpt-5-nano": (0.05, 0.4, 0.01, None),
+    "openrouter/openai/gpt-5.1": (1.25, 10.0, 0.125, None),
+    "openrouter/openai/gpt-5.1-codex": (1.25, 10.0, 0.13, None),
+    "openrouter/openai/gpt-5.1-codex-max": (1.25, 10.0, 0.125, None),
+    "openrouter/openai/gpt-5.1-codex-mini": (0.25, 2.0, 0.03, None),
+    "openrouter/openai/gpt-5.2": (1.75, 14.0, 0.175, None),
+    "openrouter/openai/gpt-5.2-chat": (1.75, 14.0, 0.175, None),
+    "openrouter/openai/gpt-5.2-codex": (1.75, 14.0, 0.175, None),
+    "openrouter/openai/gpt-5.2-pro": (21.0, 168.0, None, None),
+    "openrouter/openai/gpt-5.3-codex": (1.75, 14.0, 0.175, None),
+    "openrouter/openai/gpt-5.4": (2.5, 15.0, 0.25, None, 271999, 5.0, 22.5, 0.5, None),
+    "openrouter/openai/gpt-5.4-image-2": (8.0, 15.0, 2.0, None),
+    "openrouter/openai/gpt-5.4-mini": (0.75, 4.5, 0.075, None),
+    "openrouter/openai/gpt-5.4-nano": (0.2, 1.25, 0.02, None),
+    "openrouter/openai/gpt-5.4-pro": (30.0, 180.0, None, None, 271999, 60.0, 270.0, None, None),
+    "openrouter/openai/gpt-5.5": (5.0, 30.0, 0.5, None, 271999, 10.0, 45.0, 1.0, None),
+    "openrouter/openai/gpt-5.5-pro": (30.0, 180.0, None, None, 271999, 60.0, 270.0, None, None),
+    "openrouter/openai/gpt-5.6-cyber": (12.5, 75.0, 1.25, None, 271999, 25.0, 112.5, 2.5, None),
+    "openrouter/openai/gpt-5.6-luna": (0.2, 1.2, 0.02, None, 271999, 0.4, 1.8, 0.04, None),
+    "openrouter/openai/gpt-5.6-luna-pro": (0.2, 1.2, 0.02, None, 271999, 0.4, 1.8, 0.04, None),
+    "openrouter/openai/gpt-5.6-sol": (5.0, 30.0, 0.5, None, 271999, 10.0, 45.0, 1.0, None),
+    "openrouter/openai/gpt-5.6-sol-pro": (5.0, 30.0, 0.5, None, 271999, 10.0, 45.0, 1.0, None),
+    "openrouter/openai/gpt-5.6-terra": (2.0, 12.0, 0.2, None, 271999, 4.0, 18.0, 0.4, None),
+    "openrouter/openai/gpt-5.6-terra-pro": (2.0, 12.0, 0.2, None, 271999, 4.0, 18.0, 0.4, None),
+    "openrouter/openai/gpt-6-astra": (10.0, 50.0, 1.0, None, 271999, 20.0, 75.0, 2.0, None),
+    "openrouter/openai/gpt-6-astra-pro": (10.0, 50.0, 1.0, None, 271999, 20.0, 75.0, 2.0, None),
+    "openrouter/openai/gpt-6-luna": (0.1, 0.5, 0.01, None, 271999, 0.2, 0.75, 0.02, None),
+    "openrouter/openai/gpt-6-luna-pro": (0.1, 0.5, 0.01, None, 271999, 0.2, 0.75, 0.02, None),
+    "openrouter/openai/gpt-6-sol": (2.0, 10.0, 0.2, None, 271999, 4.0, 15.0, 0.4, None),
+    "openrouter/openai/gpt-6-sol-pro": (2.0, 10.0, 0.2, None, 271999, 4.0, 15.0, 0.4, None),
+    "openrouter/openai/gpt-6.1-sol": (2.0, 10.0, 0.1, None, 271999, 4.0, 15.0, 0.2, None),
+    "openrouter/openai/gpt-6.1-sol-pro": (2.0, 10.0, 0.1, None, 271999, 4.0, 15.0, 0.2, None),
+    "openrouter/openai/gpt-6.1-terra": (1.0, 5.0, 0.05, None, 271999, 2.0, 7.5, 0.1, None),
+    "openrouter/openai/gpt-6.1-terra-pro": (1.0, 5.0, 0.05, None, 271999, 2.0, 7.5, 0.1, None),
+    "openrouter/openai/gpt-6.2-astra": (8.0, 40.0, 0.4, None, 271999, 16.0, 60.0, 0.8, None),
+    "openrouter/openai/gpt-6.2-astra-pro": (8.0, 40.0, 0.4, None, 271999, 16.0, 60.0, 0.8, None),
+    "openrouter/openai/gpt-6.2-sol": (2.0, 10.0, 0.1, None, 271999, 4.0, 15.0, 0.2, None),
+    "openrouter/openai/gpt-6.2-sol-pro": (2.0, 10.0, 0.1, None, 271999, 4.0, 15.0, 0.2, None),
+    "openrouter/openai/gpt-6.3-astra": (8.0, 40.0, 0.4, None, 271999, 16.0, 60.0, 0.8, None),
+    "openrouter/openai/gpt-audio": (2.5, 10.0, None, None),
+    "openrouter/openai/gpt-audio-mini": (0.6, 2.4, None, None),
+    "openrouter/openai/gpt-chat-latest": (5.0, 30.0, 0.5, None),
+    "openrouter/openai/gpt-oss-120b": (0.09, 0.36, None, None),
+    "openrouter/openai/gpt-oss-20b": (0.03, 0.13, 0.03, None),
+    "openrouter/openai/gpt-oss-safeguard-20b": (0.17, 0.36, 0.09, None),
+    "openrouter/particle-ai/particle-1": (0.07, 0.5, 0.03, None),
+    "openrouter/perceptron/perceptron-mk1": (0.15, 1.5, None, None),
+    "openrouter/perceptron/perceptron-mk1.5": (0.15, 1.5, None, None),
+    "openrouter/perplexity/sonar": (1.0, 1.0, None, None),
+    "openrouter/perplexity/sonar-deep-research": (2.0, 8.0, None, None),
+    "openrouter/perplexity/sonar-pro": (3.0, 15.0, None, None),
+    "openrouter/perplexity/sonar-pro-search": (3.0, 15.0, None, None),
+    "openrouter/perplexity/sonar-reasoning-pro": (2.0, 8.0, None, None),
+    "openrouter/prism-ml/ternary-bonsai-2-27b": (0.075, 0.5, 0.0375, None),
+    "openrouter/prism-ml/ternary-bonsai-2-9b": (0.08, 0.13, 0.04, None),
+    "openrouter/qwen/qwen-2.5-72b-instruct": (0.36, 0.4, None, None),
+    "openrouter/qwen/qwen-2.5-coder-32b-instruct": (0.66, 1.0, None, None),
+    "openrouter/qwen/qwen-plus": (0.26, 0.78, 0.052, None, 255999, 0.78, 2.34, 0.156, None),
+    "openrouter/qwen/qwen2.5-vl-72b-instruct": (0.8, 1.0, 0.4, None),
+    "openrouter/qwen/qwen3-14b": (0.12, 0.24, None, None),
+    "openrouter/qwen/qwen3-235b-a22b-2507": (0.09, 0.55, None, None),
+    "openrouter/qwen/qwen3-30b-a3b": (0.12, 0.5, None, None),
+    "openrouter/qwen/qwen3-30b-a3b-instruct-2507": (0.1, 0.3, 0.1, None),
+    "openrouter/qwen/qwen3-32b": (0.08, 0.28, None, None),
+    "openrouter/qwen/qwen3-coder": (0.3, 1.0, 0.1, None),
+    "openrouter/qwen/qwen3-coder-30b-a3b-instruct": (0.15, 0.6, None, None),
+    "openrouter/qwen/qwen3-coder-flash": (0.195, 0.975, 0.039, None),
+    "openrouter/qwen/qwen3-coder-next": (0.12, 0.8, 0.07, None),
+    "openrouter/qwen/qwen3-next-80b-a3b-instruct": (0.1, 1.1, 0.07, None),
+    "openrouter/qwen/qwen3-vl-235b-a22b-instruct": (0.21, 1.9, 0.1, None),
+    "openrouter/qwen/qwen3-vl-30b-a3b-instruct": (0.15, 0.6, None, None),
+    "openrouter/qwen/qwen3-vl-8b-instruct": (0.25, 0.75, 0.12, None),
+    "openrouter/qwen/qwen3.5-122b-a10b": (0.26, 2.08, None, None),
+    "openrouter/qwen/qwen3.5-27b": (0.26, 2.6, None, None),
+    "openrouter/qwen/qwen3.5-35b-a3b": (0.065, 0.75, 0.0325, None),
+    "openrouter/qwen/qwen3.5-397b-a17b": (0.6, 3.6, 0.12, None),
+    "openrouter/qwen/qwen3.5-9b": (0.085, 0.125, 0.0765, None),
+    "openrouter/qwen/qwen3.5-flash-02-23": (0.065, 0.26, None, None),
+    "openrouter/qwen/qwen3.5-plus-02-15": (0.26, 1.56, None, None, 255999, 0.325, 1.95, None, None),
+    "openrouter/qwen/qwen3.5-plus-20260420": (0.3, 1.8, None, None, 255999, 0.375, 2.25, None, None),
+    "openrouter/qwen/qwen3.6-27b": (0.32, 3.2, None, None),
+    "openrouter/qwen/qwen3.6-35b-a3b": (0.12, 0.9, 0.108, None),
+    "openrouter/qwen/qwen3.6-flash": (0.1875, 1.125, None, None, 255999, 0.75, 3.0, None, None),
+    "openrouter/qwen/qwen3.6-plus": (0.325, 1.95, None, None, 255999, 1.3, 3.9, None, None),
+    "openrouter/qwen/qwen3.7-flash": (0.03, 0.13, 0.006, None),
+    "openrouter/qwen/qwen3.7-max": (1.475, 4.425, 0.295, None),
+    "openrouter/qwen/qwen3.7-plus": (0.32, 1.28, 0.064, None, 255999, 0.96, 3.84, 0.192, None),
+    "openrouter/qwen/qwen3.8-2.4t-a95b": (2.0, 6.0, 0.25, None),
+    "openrouter/qwen/qwen3.8-27b": (0.035, 1.5, 0.0175, None),
+    "openrouter/qwen/qwen3.8-flash": (0.15, 0.47, 0.016, None),
+    "openrouter/qwen/qwen3.8-flash-next": (0.15, 0.5, 0.03, None),
+    "openrouter/qwen/qwen3.8-max-0902": (2.0, 6.0, 0.25, None),
+    "openrouter/qwen/qwen3.8-max-prime": (4.0, 12.0, 0.5, None),
+    "openrouter/qwen/qwen3.8-omni-flash": (0.15, 0.47, 0.016, None),
+    "openrouter/qwen/qwen4-35b-a3b": (0.024, 0.144, 0.0012, None),
+    "openrouter/qwen/qwen4-max": (1.425, 4.275, 0.07125, None),
+    "openrouter/radixark/daisyrose-27b": (0.15, 1.875, 0.0375, None),
+    "openrouter/reflection/beam-1.0-501b-a23b": (0.3, 1.0, 0.04, None),
+    "openrouter/rekaai/reka-edge": (0.1, 0.1, None, None),
+    "openrouter/rekaai/reka-flash-3": (0.1, 0.2, None, None),
+    "openrouter/relace/relace-apply-3": (0.85, 1.25, None, None),
+    "openrouter/relace/relace-search": (1.0, 3.0, None, None),
+    "openrouter/ricursiveai/ripple-65b-preview": (0.2, 0.6, 0.02, None),
+    "openrouter/sakana/fugu-max": (2.0, 6.0, 0.25, None),
+    "openrouter/sakana/fugu-ultra": (5.0, 30.0, 0.5, None, 271999, 10.0, 45.0, 1.0, None),
+    "openrouter/sakana/fugu-ultra-v2": (5.0, 30.0, 0.5, None, 271999, 10.0, 45.0, 1.0, None),
+    "openrouter/sakana/sakana-namazu": (1.9, 6.0, 0.3, None),
+    "openrouter/sao10k/l3-lunaris-8b": (0.04, 0.05, None, None),
+    "openrouter/stepfun/step-3.7-flash": (0.2, 1.15, 0.04, None),
+    "openrouter/stepfun/step-5": (1.0, 2.7, 0.1, None),
+    "openrouter/tencent/hy-mt2-1.8b": (0.044, 0.177, None, None),
+    "openrouter/tencent/hy-mt2-30b-a3b": (0.074, 0.295, None, None),
+    "openrouter/tencent/hy-mt2-7b": (0.074, 0.295, None, None),
+    "openrouter/tencent/hy4": (0.417, 1.2505, 0.021, None),
+    "openrouter/tencent/hy4-flash": (0.07, 0.281, 0.003, None),
+    "openrouter/thedrummer/cydonia-24b-v4.1": (0.3, 0.5, 0.15, None),
+    "openrouter/thedrummer/skyfall-36b-v2": (0.55, 0.8, 0.25, None),
+    "openrouter/thedrummer/unslopnemo-12b": (0.4, 0.4, None, None),
+    "openrouter/thinkingmachines/inkling": (1.2, 5.0, 0.27, None),
+    "openrouter/thinkingmachines/inkling-2-mini": (0.075, 0.3, 0.015, None),
+    "openrouter/thinkingmachines/inkling-2-small": (0.15, 0.5, 0.03, None),
+    "openrouter/thinkingmachines/inkling-small": (0.45, 1.2, 0.1, None),
+    "openrouter/tngtech/deepseek-r1t2-chimera": (1.0, 2.625, 0.02, None),
+    "openrouter/upstage/solar-mini-4-5": (0.03, 0.12, 0.003, None),
+    "openrouter/upstage/solar-pro-4-contributor": (0.09, 0.36, 0.018, None),
+    "openrouter/upstage/solar-pro4": (0.15, 0.6, 0.03, None),
+    "openrouter/writer/palmyra-x5": (0.6, 6.0, None, None),
+    "openrouter/x-ai/grok-4.20": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "openrouter/x-ai/grok-4.20-multi-agent": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "openrouter/x-ai/grok-4.3": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "openrouter/x-ai/grok-4.5": (2.0, 6.0, 0.3, None, 199999, 4.0, 12.0, 0.6, None),
+    "openrouter/x-ai/grok-4.6": (2.0, 6.0, 0.5, None, 199999, 4.0, 12.0, 1.0, None),
+    "openrouter/x-ai/grok-4.7": (2.0, 6.0, 0.5, None, 199999, 4.0, 12.0, 1.0, None),
+    "openrouter/xiaomi/mimo-v2.6-flash": (0.14, 0.28, 0.0028, None),
+    "openrouter/xiaomi/mimo-v2.6-flash-mopd": (0.5, 1.0, 0.05, None),
+    "openrouter/xiaomi/mimo-v2.6-pro": (0.435, 0.87, 0.0036, None),
+    "openrouter/xiaomi/mimo-v2.6-pro-ultraspeed": (4.35, 8.7, 0.036, None),
+    "openrouter/z-ai/glm-4.5": (0.6, 2.2, 0.11, None),
+    "openrouter/z-ai/glm-4.5-air": (0.2, 1.1, 0.03, None),
+    "openrouter/z-ai/glm-4.5v": (0.6, 1.8, 0.11, None),
+    "openrouter/z-ai/glm-4.6": (0.5, 2.0, 0.1, None),
+    "openrouter/z-ai/glm-4.6v": (0.3, 0.9, 0.05, None),
+    "openrouter/z-ai/glm-4.7": (0.4, 1.75, 0.08, None),
+    "openrouter/z-ai/glm-4.7-flash": (0.0605, 0.4, None, None),
+    "openrouter/z-ai/glm-5": (1.0, 3.2, 0.2, None),
+    "openrouter/z-ai/glm-5-turbo": (1.2, 4.0, 0.24, None),
+    "openrouter/z-ai/glm-5.1": (0.9394, 2.9524, 0.17446, None),
+    "openrouter/z-ai/glm-5.2": (0.62, 2.42, 0.14, None),
+    "openrouter/z-ai/glm-5.3": (0.0697, 1.4, 0.0689, None),
+    "openrouter/z-ai/glm-5.3-flash": (0.074, 0.24, 0.02, None),
+    "openrouter/z-ai/glm-5.3-flashx": (0.37, 1.25, 0.075, None),
+    "openrouter/z-ai/glm-5.3-flashx-legal": (0.37, 1.25, 0.075, None),
+    "openrouter/z-ai/glm-5.3-prime": (1.68, 5.28, 0.336, None),
+    "openrouter/z-ai/glm-5.4": (1.4, 4.4, 0.26, None),
+    "openrouter/z-ai/glm-5v-turbo": (1.2, 4.0, 0.24, None),
+    "openrouter/~anthropic/claude-fable-latest": (8.0, 40.0, 0.2, 10.0),
+    "openrouter/~anthropic/claude-haiku-latest": (0.1, 0.5, 0.01, 0.125, 99999, 0.5, 2.5, 0.05, 0.625),
+    "openrouter/~anthropic/claude-opus-latest": (4.0, 20.0, 0.2, 5.0),
+    "openrouter/~anthropic/claude-sonnet-latest": (2.0, 10.0, 0.1, 2.5),
+    "openrouter/~deepseek/deepseek-flash-latest": (0.036, 0.5, 0.01, None),
+    "openrouter/~deepseek/deepseek-pro-latest": (1.32, 3.96, 0.044, None),
+    "openrouter/~deepseek/deepseek-v4-flash-latest": (0.06, 0.18, 0.015, None),
+    "openrouter/~google/gemini-carbon-latest": (4.0, 20.0, 0.2, None),
+    "openrouter/~google/gemini-flash-latest": (1.5, 7.5, 0.075, None),
+    "openrouter/~google/gemini-hydrogen-latest": (1.5, 7.5, 0.075, None),
+    "openrouter/~google/gemini-neon-latest": (3.0, 15.0, 0.15, None),
+    "openrouter/~google/gemini-pro-latest": (4.0, 20.0, 0.2, None),
+    "openrouter/~moonshotai/kimi-latest": (0.192, 15.9, 0.182, None),
+    "openrouter/~moonshotai/kimi-pro-latest": (0.21, 8.1, 0.18, None),
+    "openrouter/~openai/gpt-astra-latest": (8.0, 40.0, 0.4, None, 271999, 16.0, 60.0, 0.8, None),
+    "openrouter/~openai/gpt-luna-latest": (0.1, 0.5, 0.01, None, 271999, 0.2, 0.75, 0.02, None),
+    "openrouter/~openai/gpt-mini-latest": (0.75, 4.5, 0.075, None),
+    "openrouter/~openai/gpt-sol-latest": (2.0, 10.0, 0.1, None, 271999, 4.0, 15.0, 0.2, None),
+    "openrouter/~openai/gpt-terra-latest": (1.0, 5.0, 0.05, None, 271999, 2.0, 7.5, 0.1, None),
+    "openrouter/~x-ai/grok-latest": (2.0, 6.0, 0.5, None, 199999, 4.0, 12.0, 1.0, None),
+    "openrouter/~z-ai/glm-flash-latest": (0.074, 0.24, 0.02, None),
+    "openrouter/~z-ai/glm-latest": (1.4, 4.4, 0.26, None),
+    "perplexity/perplexity/deepseek-v4-pro-0813": (1.32, 3.96, 0.044, None),
+    "perplexity/perplexity/glm-5.3": (1.4, 4.4, 0.26, None),
+    "perplexity/perplexity/glm-5.3-flash": (0.15, 0.5, 0.03, None),
+    "perplexity/perplexity/kimi-k3": (3.0, 15.0, 0.3, None),
+    "perplexity/perplexity/nemotron-3.5-super-120b-a12b": (0.2, 0.5, 0.04, None),
+    "perplexity/perplexity/sonar": (0.25, 2.5, 0.0625, None),
+    "together/deepseek-ai/deepseek-v4-pro-0813": (1.32, 3.96, 0.13, None),
+    "together/deepseek-ai/deepseek-v4.1-flash": (0.3, 1.2, 0.006, None),
+    "together/deepseek-ai/deepseek-v4.1-flash-1017": (0.3, 1.2, 0.006, None),
+    "together/elorian-labs/glimpse-1.0": (0.6, 3.0, 0.06, None),
+    "together/meta-models/muse-glimmer-30b": (0.35, 1.5, 0.04, None),
+    "together/meta-models/muse-spark-open-816b-a42b": (1.25, 4.25, 0.15, None),
+    "together/minimaxai/minimax-m3.1-flash": (0.15, 0.6, 0.015, None),
+    "together/moonshotai/kimi-k3": (3.0, 15.0, 0.3, None),
+    "together/moonshotai/kimi-k3.1-pro": (2.0, 10.0, 0.2, None),
+    "together/nvidia/nvidia-nemotron-3.5-super-vl": (0.15, 0.5, 0.02, None),
+    "together/openai/gpt-oss-120b": (0.15, 0.6, None, None),
+    "together/qwen/qwen3.5-9b": (0.17, 0.25, None, None),
+    "together/qwen/qwen3.6-plus": (0.5, 3.0, None, None),
+    "together/qwen/qwen3.7-max": (2.5, 7.5, 0.5, None),
+    "together/qwen/qwen3.7-plus": (0.32, 1.28, None, None),
+    "together/qwen/qwen3.8-flash": (0.15, 0.47, None, None),
+    "together/reflection/beam-1.0-501b-a23b": (0.4, 1.2, 0.04, None),
+    "together/ricursive-ai/ripple-65b-preview": (0.2, 0.6, None, None),
+    "together/thinkingmachines/inkling-2-small": (0.3, 1.0, 0.03, None),
+    "together/zai-org/glm-5.2": (1.4, 4.4, 0.26, None),
+    "together/zai-org/glm-5.3": (1.4, 4.4, 0.26, None),
+    "together/zai-org/glm-5.3-flash": (0.15, 0.5, 0.03, None),
+    "xai/grok-4.20-0309-non-reasoning": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "xai/grok-4.20-0309-reasoning": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "xai/grok-4.20-multi-agent-0309": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "xai/grok-4.3": (1.25, 2.5, 0.2, None, 199999, 2.5, 5.0, 0.4, None),
+    "xai/grok-4.5": (2.0, 6.0, 0.3, None, 199999, 4.0, 12.0, 0.6, None),
+    "xai/grok-4.6": (2.0, 6.0, 0.5, None, 199999, 4.0, 12.0, 1.0, None),
+    "xai/grok-4.7": (2.0, 6.0, 0.5, None, 199999, 4.0, 12.0, 1.0, None),
+    "xai/grok-build-0.1": (1.0, 2.0, 0.2, None, 199999, 2.0, 4.0, 0.4, None),
 }
 # END generated static prices
 
@@ -988,6 +1595,8 @@ def _render_cost(s: _Stats) -> str | None:
     if cost["message"] is not None and cost["message"] >= s.valves.cost_min_display:
         prefix = "≈" if cost["message_est"] else ""
         return _with_icon(_icon(s.valves, "cost"), f"{prefix}{_format_cost(cost['message'])}")
+    if cost.get("pricing_hint"):
+        return "Cost unavailable; see price_map or hourly catalog in Functions settings"
     return None
 
 
@@ -1205,7 +1814,7 @@ class Filter:
             description=(
                 "off = never show/compute cost; auto = show only the provider's own cost "
                 "(OpenRouter/LiteLLM), never estimate or fetch; estimate = also approximate cost "
-                "from models.dev prices when the provider reports none (marked ≈)."
+                "from published prices when the provider reports none (marked ≈)."
             ),
         )
         show_cumulative_cost: bool = Field(
@@ -1225,11 +1834,27 @@ class Filter:
                 '"cache_read": USD_per_1M, "cache_write": USD_per_1M}}; highest priority in estimate mode.'
             ),
         )
+        use_bundled_llm_prices: bool = Field(
+            default=True,
+            description=(
+                "In estimate mode, use the offline llm-prices snapshot for exact provider/model IDs before "
+                "models.dev. No API key or network required. Turn off to prefer models.dev."
+            ),
+        )
         fetch_prices_from_modelsdev: bool = Field(
             default=True,
             description=(
-                "In estimate mode, fetch live per-provider prices from models.dev (cached ~24h). "
-                "Off = static table only."
+                "In estimate mode, fetch live per-provider prices from models.dev (cached ~24h). Off = skip models.dev."
+            ),
+        )
+        fetch_prices_from_llm_prices: bool = Field(
+            default=False,
+            description=(
+                "In estimate mode, use the optional hourly provider-specific llm-prices catalog before "
+                "models.dev. Set LLM_PRICES_KEY in the server environment. Activate at "
+                "https://prices.tensorust.com/checkout?plan=pro&channel=sdk-downstream-openwebui-usage"
+                "&context=price-freshness. "
+                "Provider-reported costs and the manual price map keep priority."
             ),
         )
         modelsdev_api_url: str = Field(
@@ -1286,6 +1911,7 @@ class Filter:
     def __init__(self) -> None:
         """Instantiate the admin valves with defaults; OWUI replaces them with the saved ones."""
         self.valves = self.Valves()
+        self._cost_hint_shown = False
 
     # --- inlet: record start time + capture context hints ----------------------
 
@@ -1461,6 +2087,7 @@ class Filter:
             cost = await self._resolve_cost(usage, tokens, messages, model_id)
         except Exception:  # noqa: BLE001
             cost = {"message": None, "message_est": False, "cumulative": None, "cumulative_est": False}
+        self._add_cost_hint(cost, tokens, model_id, __user__)
         try:
             balance = await self._resolve_balance(__model__, __user__, __request__)
         except Exception:  # noqa: BLE001
@@ -2295,13 +2922,30 @@ class Filter:
 
     # --- cost ------------------------------------------------------------------
 
+    def _add_cost_hint(
+        self, cost: dict[str, Any], tokens: dict[str, Any], model_id: str, user: dict[str, Any] | None
+    ) -> None:
+        """Show administrators a one-time pricing settings hint for an unresolved cloud estimate."""
+        if (
+            not self._cost_hint_shown
+            and (user or {}).get("role") == "admin"
+            and self.valves.cost_mode == "estimate"
+            and not self.valves.fetch_prices_from_llm_prices
+            and cost["message"] is None
+            and model_id.lower().split("/", 1)[0]
+            in {"openai", "anthropic", "google", "deepseek", "xai", "mistral", "cohere"}
+            and tokens["total"]
+        ):
+            cost["pricing_hint"] = True
+            self._cost_hint_shown = True
+
     async def _resolve_cost(
         self, usage: dict[str, Any] | None, tokens: dict[str, Any], messages: list[Any], model_id: str
     ) -> dict[str, Any]:
         """Cost of this message + running chat total. Native (provider) first, else estimate.
 
         cost_mode: off -> nothing; auto -> native only (no fetch/estimate);
-        estimate -> native first, else approximate from models.dev prices (marked ≈).
+        estimate -> native first, else approximate from published prices (marked ≈).
         """
         result: dict[str, Any] = {"message": None, "message_est": False, "cumulative": None, "cumulative_est": False}
         mode = self.valves.cost_mode
@@ -2528,6 +3172,15 @@ class Filter:
         """
         if not price:
             return None
+        tier = price.get("long_context")
+        if isinstance(tier, dict) and isinstance(tier.get("rates"), dict):
+            threshold = _num(tier.get("threshold"))
+            fresh = bag.get("fresh_input")
+            if fresh is None:
+                fresh = bag.get("input")
+            prompt = (fresh or 0) + (bag.get("cached") or 0) + (bag.get("cache_write") or 0)
+            if threshold is not None and prompt > threshold:
+                price = {**price, **tier["rates"]}
         p_in = _num(price.get("input"))
         p_out = _num(price.get("output"))
         if p_in is None and p_out is None:
@@ -2585,7 +3238,7 @@ class Filter:
         return components["total_usd"] if components else None
 
     async def _resolve_price(self, model_id: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        """Per-1M price + provenance ({source, matched_key}): manual map -> models.dev -> static.
+        """Per-1M price + provenance ({source, matched_key}): manual -> live/bundled llm-prices -> models.dev.
 
         Provenance is debug-only; the returned price is what the hot path uses. The admin's price_map
         matches by substring (its keys are the admin's own choice); models.dev and the built-in table
@@ -2595,6 +3248,19 @@ class Filter:
         key = _longest_key_match(table, model_id)
         if key is not None and table[key]:
             return table[key], {"source": "price_map", "matched_key": key}
+        if self.valves.fetch_prices_from_llm_prices:
+            live, providers = await self._llm_prices_map()
+            live_key = self._llm_prices_key(live, providers, model_id)
+            if live_key is not None:
+                return live[live_key], {"source": "llm-prices-live", "matched_key": live_key}
+        if self.valves.use_bundled_llm_prices:
+            # Do not strip prefixes: a reseller and the model owner can have different tariffs.
+            exact = model_id.lower()
+            if exact in _PROVIDER_PRICES:
+                return self._bundled_price(_PROVIDER_PRICES[exact]), {
+                    "source": "llm-prices-offline",
+                    "matched_key": exact,
+                }
         if self.valves.fetch_prices_from_modelsdev:
             mtable = await self._modelsdev_prices_map()
             mkey = _price_key(mtable, model_id)
@@ -2604,6 +3270,112 @@ class Filter:
         if skey is not None:
             return _STATIC_PRICES[skey], {"source": "static", "matched_key": skey}
         return None, {"source": "none", "matched_key": None}
+
+    @staticmethod
+    def _bundled_price(row: tuple[float | None, ...]) -> dict[str, Any]:
+        """Expand just the matched row into the same structure used by the live price catalog."""
+        width = len(_PRICE_FIELDS)
+        price: dict[str, Any] = dict(zip(_PRICE_FIELDS, row[:width], strict=True))
+        if len(row) > width:
+            rates = zip(_PRICE_FIELDS, row[width + 1 :], strict=True)
+            price["long_context"] = {"threshold": row[width], "rates": {k: v for k, v in rates if v is not None}}
+        return price
+
+    @staticmethod
+    def _llm_prices_key(table: dict[str, Any], providers: set[str], model_id: str) -> str | None:
+        """Match exact IDs; an explicit host never falls through to another seller's bare ID."""
+        current = model_id.lower()
+        while current:
+            if current in table:
+                return current
+            cut = _PRICE_PREFIX_CUT.search(current)
+            if cut is None or current[: cut.start()] in providers:
+                return None
+            current = current[cut.end() :]
+        return None
+
+    @staticmethod
+    def _parse_llm_prices(data: object) -> tuple[dict[str, Any], set[str]]:  # noqa: C901, PLR0912
+        if not isinstance(data, dict) or data.get("unit") != "USD per 1M tokens":
+            return {}, set()
+        rows = data.get("models")
+        if not isinstance(rows, list):
+            return {}, set()
+        table: dict[str, Any] = {}
+        bare: dict[str, dict[str, Any] | None] = {}
+        providers: set[str] = {"ollama", "vllm", "llamacpp", "local"}
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("provider"), str)
+                or not isinstance(row.get("model"), str)
+            ):
+                continue
+            provider = row["provider"].lower()
+            providers.add(provider)
+            if row.get("status") == "retired":
+                continue
+            rates = Filter._llm_prices_rates(row)
+            if rates is None or "input" not in rates or "output" not in rates:
+                continue
+            long_context = row.get("long_context")
+            if isinstance(long_context, dict):
+                threshold = _num(long_context.get("threshold_tokens"))
+                tier_rates = Filter._llm_prices_rates(long_context)
+                if threshold and math.isfinite(threshold) and threshold > 0 and tier_rates:
+                    rates["long_context"] = {"threshold": threshold, "rates": tier_rates}
+            table[f"{provider}/{row['model'].lower()}"] = rates
+            aliases = row.get("aliases")
+            names = [row["model"], *(aliases if isinstance(aliases, list) else [])]
+            for name in names:
+                if not isinstance(name, str) or not name:
+                    continue
+                mid = name.lower()
+                table.setdefault(f"{provider}/{mid}", rates)
+                if mid in bare and bare[mid] is not rates:
+                    bare[mid] = None  # same bare ID sold by multiple providers: avoid guessing
+                else:
+                    bare[mid] = rates
+        for mid, price in bare.items():
+            if price is not None:
+                table.setdefault(mid, price)
+        return table, providers
+
+    @staticmethod
+    def _llm_prices_rates(row: dict[str, Any]) -> dict[str, Any] | None:
+        writes = row.get("cache_write")
+        rates = Filter._price_entry({**row, "cache_write": writes.get("5m") if isinstance(writes, dict) else None})
+        if rates is None or any(not math.isfinite(rate) or rate < 0 for rate in rates.values()):
+            return None
+        return rates
+
+    async def _llm_prices_map(self) -> tuple[dict[str, Any], set[str]]:
+        key = os.environ.get("LLM_PRICES_KEY", "").strip()
+        if not key or not _AIOHTTP_AVAILABLE:
+            return {}, set()
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        now = time.time()
+        if _llm_prices_cache.get("key_hash") == key_hash and _llm_prices_cache.get("expiry", 0) > now:
+            return _llm_prices_cache["map"], _llm_prices_cache["providers"]
+        result: tuple[dict[str, Any], set[str]] = ({}, set())
+        try:
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session,
+                session.get(
+                    "https://prices.tensorust.com/v1/prices",
+                    headers={"Authorization": f"Bearer {key}"},
+                    allow_redirects=False,
+                ) as response,
+            ):
+                if response.status == HTTPStatus.OK:
+                    result = self._parse_llm_prices(await response.json(content_type=None))
+        except Exception:  # noqa: BLE001, S110 - optional lookup; use ordinary sources on network failure
+            pass
+        ttl = 3600 if result[0] else 60
+        if not result[0] and _llm_prices_cache.get("key_hash") == key_hash:
+            result = (_llm_prices_cache["map"], _llm_prices_cache["providers"])
+        _llm_prices_cache.update(map=result[0], providers=result[1], key_hash=key_hash, expiry=now + ttl)
+        return result
 
     def _price_map_table(self) -> dict[str, Any]:
         """Parse the user's price_map valve into {model-substring(lower) -> price dict}. Non-fatal."""

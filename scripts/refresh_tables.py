@@ -1,4 +1,4 @@
-"""Refresh the plugin's built-in model tables from models.dev — a step of every release.
+"""Refresh the plugin's built-in tables from llm-prices and models.dev — a step of every release.
 
 `_STATIC_PRICES` in usage_display.py is generated: this script rewrites the block between its
 `# BEGIN generated static prices` / `# END generated static prices` lines with the models the vendors
@@ -10,11 +10,12 @@ model ids, never families.
 of the context metric). The script only reports, for every current first-party model, where that table
 disagrees with models.dev or has no key at all; a maintainer edits the table from the report.
 
-Stdlib only, like scripts/release.py. Nothing is written when the fetch fails or selects no model.
+The dev-only llm-prices package supplies the exact provider/model table. No second download is
+needed at release time. Nothing is written when the models.dev fetch fails or selects no model.
 
-    python3 scripts/refresh_tables.py                  # fetch models.dev, rewrite prices, print the context report
-    python3 scripts/refresh_tables.py --source api.json  # the same from a saved copy of api.json
-    python3 scripts/refresh_tables.py --dry-run        # print the new price block instead of writing it
+    make tables                                        # refresh prices, print the context report
+    uv run --locked python scripts/refresh_tables.py --source api.json  # from a saved copy
+    uv run --locked python scripts/refresh_tables.py --dry-run          # print without writing
 """
 
 from __future__ import annotations
@@ -24,10 +25,13 @@ import ast
 import calendar
 import datetime as dt
 import json
+import math
 import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+import llm_prices
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "usage_display.py"
@@ -104,6 +108,27 @@ def select_prices(data: dict[str, Any], since: dt.date) -> dict[str, dict[str, d
     return out
 
 
+def provider_prices() -> dict[str, tuple[float | None, ...]]:
+    """Export listed base rates, plus a long-context tier where available. Never infer a seller."""
+    rows: dict[str, tuple[float | None, ...]] = {}
+    for row in llm_prices.all_prices():
+        if row.status != "listed" or row.input is None or row.output is None:
+            continue
+        key = f"{row.provider}/{row.model}".lower()
+        values: tuple[float | None, ...] = (row.input, row.output, row.cache_read, row.cache_write.get("5m"))
+        tier = row.long_context
+        if tier is not None:
+            values += (tier.threshold_tokens, tier.input, tier.output, tier.cache_read, tier.cache_write.get("5m"))
+        if key in rows or any(v is not None and (not math.isfinite(v) or v < 0) for v in values):
+            msg = f"Duplicate or invalid llm-prices entry: {key}"
+            raise ValueError(msg)
+        rows[key] = values
+    if not rows:
+        msg = "No listed llm-prices rates found"
+        raise ValueError(msg)
+    return rows
+
+
 def render_block(prices: dict[str, dict[str, dict[str, float]]], today: dt.date, since: dt.date) -> str:
     """The generated block, markers included, in the layout ruff format keeps."""
     count = sum(len(rows) for rows in prices.values())
@@ -115,6 +140,18 @@ def render_block(prices: dict[str, dict[str, dict[str, float]]], today: dt.date,
     for vendor, rows in prices.items():
         lines.append(f"    # --- {vendor} ---")
         lines.extend(f"    {json.dumps(model_id)}: {_render_rates(rates)}," for model_id, rates in rows.items())
+    provider_rows = provider_prices()
+    lines.extend(
+        [
+            "}",
+            "",
+            f"# llm-prices {llm_prices.__version__} ({llm_prices.GENERATED}), {len(provider_rows)} provider/model IDs.",
+            f"# {llm_prices.PRICES_VERSION}",
+            "# USD per 1M: input, output, cache read, 5m cache write. Optional: threshold, then the same four rates.",
+            "_PROVIDER_PRICES: dict[str, tuple[float | None, ...]] = {",
+        ]
+    )
+    lines.extend(f"    {json.dumps(key)}: {values!r}," for key, values in sorted(provider_rows.items()))
     lines.extend(["}", END])
     return "\n".join(lines)
 

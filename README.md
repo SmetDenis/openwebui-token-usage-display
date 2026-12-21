@@ -49,7 +49,7 @@ tokens when a provider reports no usage; the plugin loads fine without it.
   Chat Completions (OpenAI-compatible) or Ollama model, or a pipe that passes such a response through. For the
   Responses API it needs Open WebUI 0.13.0+ (non-streaming) or 0.13.1+ (streaming); a Responses stream that
   stopped on a content filter or failed is flagged too, because Open WebUI reports all three the same way
-- **Cost** - the provider's own reported cost when available (OpenRouter, LiteLLM, ...), or an optional estimate from [models.dev](https://models.dev) prices (always marked `≈`); shown per message (`💰`)
+- **Cost** - the provider's own reported cost when available (OpenRouter, LiteLLM, ...), or an optional estimate from [llm-prices](https://pypi.org/project/llm-prices/) and [models.dev](https://models.dev) (always marked `≈`); shown per message (`💰`)
   and as a running chat total (`💰Σ`)
 - **OpenRouter balance** (`💳`, off by default) - what is left on your OpenRouter account, asked from
   OpenRouter after each response; see [OpenRouter balance](#openrouter-balance)
@@ -121,24 +121,33 @@ Cost has three modes, set by the **`cost_mode`** valve:
 
 1. **`auto`** (default) - show cost **only when your provider or proxy reports it** in the usage payload
    (e.g. OpenRouter's `usage.cost`, a LiteLLM proxy). Nothing is fetched or estimated - this is always the real, billed number.
-2. **`estimate`** - additionally *approximate* the cost from models.dev prices whenever the provider reports none. Estimates are always marked `≈`.
+2. **`estimate`** - additionally *approximate* the cost from published rates whenever the provider reports none. Estimates are always marked `≈`.
 3. **`off`** - never show, compute or fetch anything cost-related.
 
-In `estimate` mode the price is resolved as: your manual **`price_map`** valve → live models.dev
-`api.json` (per-provider prices, cached ~24h) → a built-in offline price table. Cached and reasoning tokens are priced correctly.
+In `estimate` mode, manual **`price_map`** entries take priority. Next come the optional live
+llm-prices catalog, the bundled llm-prices snapshot, live models.dev (cached ~24h), then the
+models.dev offline table.
+
+The bundled snapshot covers exact seller/model IDs such as `bedrock/amazon.nova-2-lite-v1:0`
+or `openrouter/openai/gpt-4o`. A match needs no price request, package install or API key.
+It includes standard text rates, cache reads, five-minute cache writes and long-context tiers
+where published. A bare ID or an unknown prefix continues through the existing pricing sources.
+Set `use_bundled_llm_prices` to off to skip the snapshot and prefer the existing models.dev lookup.
+
+To use an independently refreshed provider-specific catalog in the existing per-response estimate, enable `fetch_prices_from_llm_prices` and set `LLM_PRICES_KEY` in the Open WebUI server environment. [Activate the hourly pricing catalog](https://prices.tensorust.com/checkout?plan=pro&channel=sdk-downstream-openwebui-usage&context=price-freshness). The filter caches the catalog for an hour, keeps manual prices and provider-reported bills at their existing priority, and uses the normal pricing sources if live rates are unavailable. The key stays in the server environment.
 
 - **`price_map`** matches any part of the model id (`{"deepseek": {...}}` prices every DeepSeek model).
-- **models.dev and the built-in table** match only the model's own id, also behind a provider prefix
+- **models.dev and its built-in table** match only the model's own id, also behind a provider prefix
   (`openai/gpt-6.1-terra`, a connection prefix `openai.gpt-6.1-terra`, `au.anthropic.claude-opus-4-8`). A
   related model is a different price, so an id they don't list (a dated snapshot such as
   `gpt-6.1-terra-2026-10-01`, a `-fast` variant) gets no estimate rather than its neighbour's price - add it
   to `price_map`.
-- **The built-in table** is rebuilt from models.dev before every release and holds only the models the
+- **The models.dev table** is rebuilt before every release and holds only the models the
   vendors themselves sell that came out in the last 4 months. It is there for when models.dev cannot be
   reached; older models are priced by models.dev or your `price_map`.
 - If a chat has a response the plugin could not price, the chat total `💰Σ` is marked `≈`: it is too low.
 
-> **Estimates are approximate on purpose.** models.dev lists *published* per-provider prices; your real
+> **Estimates are approximate on purpose.** Both catalogs list *published* per-provider prices; your real
 > bill can differ, sometimes by a large multiple (gateways route the same model id to different upstream
 > providers at different prices, apply cache/tier/long-context adjustments a static table can't see).
 > When you need the exact figure, use a provider/proxy that reports `cost` in usage - `auto` mode is then
@@ -180,7 +189,7 @@ OpenRouter's `GET /api/v1/credits`.
 - **Line appearance** is configurable: `separator`, `icon_style` (`emoji` / `simple` monochrome / `off`
   bare values), and `compact_numbers` (abbreviate token counters as `k`/`M`).
 - Context detection: manual size override, a custom `{"model-substring": tokens}` map, the live models.dev fetch toggle, and optional llama.cpp / llama-swap URLs (the size a backend advertises is read automatically).
-- Cost: `cost_mode`, a running chat-total toggle, a `cost_min_display` threshold, a manual `price_map`, and the live models.dev price-fetch toggle.
+- Cost: `cost_mode`, a running chat-total toggle, a `cost_min_display` threshold, a manual `price_map`, the offline llm-prices toggle, and the live llm-prices and models.dev price-fetch toggles.
 - OpenRouter balance: `show_balance`, `openrouter_api_key`, `balance_for_all_users`, `balance_on_every_model`.
 
 ## Troubleshooting
@@ -242,7 +251,7 @@ Turn on the **`debug_mode`** valve and open the **"Token Usage & Cost Display - 
 - In a Realtime voice call (Open WebUI 0.12.0+), the replies the voice model speaks on its own never pass
   through filters, so they get no stats line; the questions it hands to the chat model are ordinary responses
   and do.
-- Estimated cost (`≈`) is a ballpark from published models.dev prices, not your invoice. Provider-reported cost (`auto` mode) is exact.
+- Estimated cost (`≈`) is a ballpark from published rates, not your invoice. Provider-reported cost (`auto` mode) is exact.
 
 ## Links
 
