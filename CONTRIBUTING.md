@@ -19,7 +19,7 @@ Open WebUI. Everything else in this repo is the test harness, docs, and CI aroun
 make install-dev   # uv sync --locked: creates .venv with the exact tool versions from uv.lock
 ```
 
-Dev tools (ruff, mypy, pytest, pytest-cov, pydantic) are declared in the `dev` dependency group of
+Dev tools (ruff, mypy, pytest, pytest-cov, pydantic, llm-prices) are declared in the `dev` dependency group of
 `pyproject.toml` and pinned exactly in the committed `uv.lock`. Every `make` target runs them through
 `uv run --locked`, so an out-of-date lock fails loudly instead of silently using different versions.
 After editing the dependency group run `make lock`; to take newer tool versions run `make upgrade`
@@ -82,8 +82,8 @@ tested against the same pydantic it runs on in production.
 Every merge to `main` that changes `usage_display.py` is a release; CI tags and publishes it.
 
 1. Make the change with a test.
-2. If it touches `usage_display.py`, run `make tables`: it regenerates the built-in price table from
-   models.dev and prints where the hand-written context table disagrees with it — fix those entries by
+2. If it touches `usage_display.py`, run `make tables`: it regenerates the provider/model snapshot from
+   the locked llm-prices package and the fallback table from models.dev. It reports context mismatches — fix those entries by
    hand (specialised TTS/image/live variants may stay on their family size). The `/release` Claude Code
    skill walks steps 2-5.
 3. Run `make bump PART=<part>`:

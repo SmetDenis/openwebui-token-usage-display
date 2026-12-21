@@ -25,8 +25,8 @@ lock:  ## Re-lock after editing [dependency-groups] in pyproject.toml (never for
 bump:  ## Set the next version from the latest release tag in every file: make bump PART=major|minor|patch
 	python3 scripts/release.py bump $(PART)
 
-tables:  ## Before a release: regenerate the built-in price table from models.dev and report context-table drift
-	python3 scripts/refresh_tables.py
+tables:  ## Before a release: refresh the provider and models.dev tables and report context-table drift
+	$(RUN) python scripts/refresh_tables.py
 
 release-check:  ## Check the version is written the same everywhere and is above every release
 	python3 scripts/release.py check

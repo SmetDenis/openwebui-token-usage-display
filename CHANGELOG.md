@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format loosely foll
 
 ## [2.12.0]
 
+- In `estimate` mode, exact provider/model IDs now use bundled llm-prices rates before models.dev. No API key, extra installation or price fetch is needed for a match. Turn off `use_bundled_llm_prices` to skip this snapshot. The default `auto` mode still shows only provider-reported costs.
 - Optional hourly llm-prices catalog for provider-specific cost estimates with cache and long-context rates. Enable the admin valve and configure `LLM_PRICES_KEY` on the server. Provider-reported costs and manual prices take precedence. When an explicitly qualified cloud model has no estimate, an administrator sees a one-time settings hint.
 - Refresh the built-in price table from models.dev for December, including GPT-6.2/6.3 and updated Gemini prices. Update context-window families for Mistral 5, MiniMax M4 and GLM-5.4.
 

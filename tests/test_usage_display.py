@@ -3334,6 +3334,7 @@ def test_resolve_price_modelsdev_populated_map_match(
 
     monkeypatch.setattr(f, "_modelsdev_prices_map", _prices)
     f.valves.fetch_prices_from_modelsdev = True
+    f.valves.use_bundled_llm_prices = False
     price, prov = run_async(f._resolve_price("openai/gpt-4o"))
     assert price == {"input": 3.0, "output": 12.0}
     assert prov == {"source": "modelsdev", "matched_key": "gpt-4o"}
@@ -3654,6 +3655,7 @@ def test_live_catalog_is_opt_in_provider_aware_and_cached(
     f = mod.Filter()
     assert f.valves.fetch_prices_from_llm_prices is False
     f.valves.fetch_prices_from_llm_prices = True
+    monkeypatch.setattr(mod, "_PROVIDER_PRICES", {"openai/new-chat": (10, 20, None, None)})
     monkeypatch.setenv("LLM_PRICES_KEY", "lpp_live_test")
     monkeypatch.setattr(mod, "_llm_prices_cache", {"map": {}, "providers": set(), "expiry": 0, "key_hash": ""})
     url = "https://prices.tensorust.com/v1/prices"
@@ -4348,3 +4350,47 @@ def test_prefill_without_request_hook_does_not_capture_unreset_timing(usage_disp
     assert run_async(f.stream(event, metadata)) is event
     assert metadata == {}
     assert f._resolve_prefill_timing(event["usage"], metadata)["prefill_tps"] is None
+
+
+def test_bundled_estimates_use_full_seller_id_before_any_price_fetch(
+    usage_display_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = usage_display_module.Filter()
+    f.valves.cost_mode = "estimate"
+    f.valves.debug_mode = True
+    rates = (2, 12, 0.2, 2.5, 200_000, 4, 18, 0.4, 5)
+    monkeypatch.setattr(usage_display_module, "_PROVIDER_PRICES", {"host/vendor/chat": rates})
+
+    async def _unexpected() -> None:
+        pytest.fail("local provider prices must not trigger a price fetch")
+
+    monkeypatch.setattr(f, "_modelsdev_prices_map", _unexpected)
+    monkeypatch.setattr(f, "_llm_prices_map", _unexpected)
+    model = "Host/Vendor/Chat"
+    tokens = make_tokens(fresh_input=99_000, cached=100_000, cache_write=1_000, output=2_000)
+    at = run_async(f._resolve_cost(make_usage(), tokens, [], model))
+    assert at["message"] == pytest.approx(0.2445)
+    assert at["message_est"] is True
+    assert at["debug"]["price"]["source"] == "llm-prices-offline"
+    tokens["fresh_input"] += 1
+    above = run_async(f._resolve_cost(make_usage(), tokens, [], model))
+    assert above["message"] == pytest.approx(0.477004)
+    assert run_async(f._resolve_cost(make_usage(cost=0.123), tokens, [], model))["message"] == 0.123
+    f.valves.price_map = '{"chat":{"input":8,"output":10}}'
+    assert run_async(f._resolve_price(model))[1]["source"] == "price_map"
+
+
+def test_bundled_estimates_preserve_fallbacks_and_live_opt_in(
+    usage_display_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = usage_display_module.Filter()
+    monkeypatch.setattr(usage_display_module, "_PROVIDER_PRICES", {"host/chat": (1, 2, None, None)})
+    monkeypatch.setattr(usage_display_module, "_STATIC_PRICES", {"chat": {"input": 9, "output": 10}})
+    monkeypatch.delenv("LLM_PRICES_KEY", raising=False)
+    f.valves.fetch_prices_from_modelsdev = False
+    f.valves.fetch_prices_from_llm_prices = True
+    assert run_async(f._resolve_price("host/chat"))[1]["source"] == "llm-prices-offline"
+    for model in ("other/chat", "chat", "proxy/host/chat", "host/chat-plus"):
+        assert run_async(f._resolve_price(model))[1]["source"] in {"static", "none"}
+    f.valves.use_bundled_llm_prices = False
+    assert run_async(f._resolve_price("host/chat"))[1]["source"] == "static"
