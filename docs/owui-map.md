@@ -5,15 +5,50 @@ machinery, the request lifecycle, usage normalization, persistence, events, and 
 that constrain the plugin's UX. Paths are relative to the Open WebUI repo root.
 
 **Verified against Open WebUI `v0.11.0`** (commit `01f4282f1`) plus a diff check of `v0.11.0...v0.11.1`
-(released 2026-08-25): none of the mechanisms below changed in `v0.11.1` — its backend diff touches
-Socket.IO Redis locks/heartbeats, model tag normalization and error constants only. A diff check of
+(released 2026-08-25): the one mechanism below that changed in `v0.11.1` is `normalize_usage`, which since then
+adds llama.cpp's `cache_n` to `prompt_n` for `input_tokens` (missed by that check, found in 2026-12). A diff check of
 `v0.11.4...v0.12.0` (released 2026-10-10) re-walked every mechanism below; what moved is listed
 under "What changed in v0.12.0", and the line numbers cited elsewhere are still those of v0.11.0. A
 `v0.12.0...v0.12.5` diff (released 2026-10-29, so it covers 0.12.1-0.12.4 too) re-checked the files the
 plugin reads; what moved is under "What changed in v0.12.1-v0.12.5". A `v0.12.5...v0.13.0` diff
-(released 2026-11-03) re-walked every mechanism below; what moved is under "What changed in v0.13.0".
+(released 2026-11-03) re-walked every mechanism below; what moved is under "What changed in v0.13.0". Of
+`v0.13.3...v0.14.3` (released 2026-12-18) only selected paths were checked: "Usage details across model calls".
 OWUI internals shift between versions — before relying on any claim, re-check it against a current
 checkout (the local clone path and freshness-check commands live in `CLAUDE.local.md`).
+
+## Usage details across model calls (v0.14.1-v0.14.3)
+
+Checked for issue #62 in `v0.14.3` (2026-12-18, the latest release), with the real `utils/response.py` of ten
+releases from v0.10.2 on run through the plugin. Not a re-walk of this map.
+
+**Since v0.14.1 (`800d01eb`, OWUI issue #36023) the two detail families mean different things after a merge of
+several calls** (`utils/response.py:112-164`, `merge_usage`):
+
+| Family | Through v0.14.0 | Since v0.14.1 |
+|---|---|---|
+| `input_tokens_details`, `output_tokens_details` | sum over the calls that sent it | **whole-turn sum**; a call without it is read from its alias |
+| `prompt_tokens_details`, `completion_tokens_details` | sum over the calls that sent it | **the last call's**, removed when the last call sent none |
+
+- Deliberate and in the release notes: the aliases now match `prompt_tokens`/`completion_tokens`, which have been
+  the last call's since 0.11.0. A single call's usage is stored as sent, so both readings agree there.
+- `input_tokens_details: null` defeats it: `record.get(canonical, record.get(alias))` returns the `null`, so
+  nothing is summed and only the last call's alias is left. new-api sends that key as `null` (no `omitempty` in
+  `relaykit/dto/openai_response.go`, seen in its golden files). No whole-turn count reaches the outlet then.
+- A merge also happens outside the tool loop: "Continue Response" and a resumed tool approval start from the
+  stored usage (`utils/middleware.py:5145`; non-streaming `:4684-4688`).
+- Unchanged: the token, cost and top-level Anthropic cache sums, the `incomplete` key, and OWUI's own order in
+  `models/analytics_sessions.py:99-108` (`input_tokens_details` before `prompt_tokens_details`).
+
+Also looked at in v0.14.3, nothing that breaks the plugin: `utils/filter.py` (stream filters skip a router's
+`selected_model_id` event), `outlet_filter_handler` (`info` is now rebuilt from `usage` when absent), the order
+stream filter → usage capture, one `__metadata__` dict from `request` to outlet, `status`/`citation` persistence,
+the `status_updates`/`citations` render gates, `get_openai_connection`. **Since v0.14.0 function hooks must be
+`async def`** (`utils/plugin.py`: plain ones are converted on load or refused); the plugin's four are. Pins:
+pydantic `2.13.4`, aiohttp `3.14.5` (both unchanged).
+
+Unreleased (`dev`, 2026-12-27, `d69601cb8`): Ollama's `prompt_eval_cached_count` will arrive as `cached_tokens` in
+both detail families. `💾` will then show for native Ollama, and the reason Ollama prefill is not displayed (no
+cached count) has to be looked at again.
 
 ## Prefill hook contract (v0.13.0 and v0.13.3, PR #51)
 
@@ -82,9 +117,9 @@ not change.
    `convert_responses_usage_to_chat_completions` (`utils/response.py:235-241`): `normalize_usage`, then
    `input_tokens`/`input_tokens_details`/`output_tokens`/`output_tokens_details` are copied to
    `prompt_tokens`/`prompt_tokens_details`/`completion_tokens`/`completion_tokens_details`. `merge_usage` sums
-   each detail dict on its own, so after a tool turn both copies hold the same sums. In 0.12.5 the raw
-   Responses shape went to the middleware as is. Every plugin reader takes the first family that has a value,
-   so nothing is counted twice (`test_outlet_reads_owui_0130_responses_usage_with_both_detail_families_once`).
+   each detail dict on its own, so after a tool turn both copies hold the same sums (**until 0.14.1**, see
+   "Usage details across model calls"). In 0.12.5 the raw Responses shape went to the middleware as is. The
+   plugin never adds the two families up, so nothing is counted twice (`test_outlet_reads_owui_0130_responses_usage_with_both_detail_families_once`).
 3. **A truncated Responses stream keeps its usage.** `handle_responses_streaming_event` handles
    `response.incomplete` like `response.completed` (`utils/response.py:838`, PR #33619). Before, a stream cut
    by the token limit or a content filter reported no usage and left `{'incomplete': True}` (tiktoken `≈` in
@@ -462,7 +497,8 @@ instead.
 - `merge_usage:105` — multi-round tool turns: sums `USAGE_SUMMABLE_KEYS` = `USAGE_TOKEN_KEYS:55`
   ∪ `USAGE_COST_KEYS:61` (`cost, total_cost, input_cost, output_cost, prompt_cost, completion_cost`
   — how proxy-reported cost survives normalization) and deep-sums the four `USAGE_DETAIL_KEYS:72`
-  `*_tokens_details` dicts. Ollama duration fields (and, through 0.12.4, the top-level Anthropic cache
+  `*_tokens_details` dicts (since 0.14.1 the sums go to the `input_*`/`output_*` pair only, see "Usage details
+  across model calls"). Ollama duration fields (and, through 0.12.4, the top-level Anthropic cache
   fields) are in none of those sets → **last round wins** for timing (and, before 0.12.5, cache). This is
   the OWUI limitation the plugin documents rather than fixes. Since 0.12.5 the two Anthropic cache fields
   are in `USAGE_TOKEN_KEYS` and summed. Since **0.11.0** (`df94268e8`) the merge then rewrites

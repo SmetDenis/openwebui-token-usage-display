@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format loosely foll
 [Keep a Changelog](https://keepachangelog.com/). The authoritative version is the
 `version:` field in the `usage_display.py` docstring.
 
+## [2.11.2]
+
+Cached, reasoning and audio tokens cover the whole response again on Open WebUI 0.14.1+ ([#62](https://github.com/SmetDenis/openwebui-token-usage-display/issues/62)). No metric or valve changed.
+
+- **Fixed: `💾`, `🧠` and `🔊` showed only the last request of a response with tool calls.** Open WebUI 0.14.1 moved the whole-response sums of these counts to other fields and left the last request's in the old ones, which the plugin read first. In the reported 22-request response `💾` said 122,752 instead of 2,384,868, and `🧠` 425 instead of 9,083. Open WebUI 0.14.0 and older were not affected, and responses with a single request never were.
+- **Fixed: the estimated cost (`≈`) of such responses was several times too high**, and so was the chat total `💰Σ`: the cached tokens of the earlier requests were priced as full-price input. This only concerns `cost_mode` `estimate` where the provider reports no cost of its own; a reported cost was always right.
+- **Fixed: a doubled cache in `Σ`, `🧮`, `📐` and the estimate** when a proxy reports the cache read both in the token details and in Anthropic's top-level field, and the last request missed the cache.
+- Stats lines already shown under old responses stay as they were saved. The chat totals (`🧮`, `💰Σ`) are right again from the next response on.
+- **Known limit:** a gateway that sends an empty `input_tokens_details: null` with its usage (new-api does) makes Open WebUI 0.14.1+ lose the sum, so `💾` still shows the last request there. The plugin has nothing to restore it from.
+- **Built-in prices refreshed from models.dev:** new in the offline table are `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-4-neon`, `gemini-4-hydrogen`, `glm-5.4`, `minimax-m4`, `mistral-5-flash`, `qwen4-max` and others. `gemini-3.8-flash` and `gemini-4-carbon` now cost twice as much there. `claude-opus-5`, `gemini-3.6-flash`, `gemini-3.7-flash`, `deepseek-v4-pro`, `grok-4.6`, `kimi-k3`, `glm-5.3`, `qwen3.8-max` and others are older than the table's 4-month window and fall out of it; the live models.dev table or `price_map` still prices them.
+- **Built-in context sizes** added for `glm-5.4`, `minimax-m4`, `mistral-5`, `mistral-large-latest`, `qwen4-max` and `qwen4-35b-a3b`; they used to fall back to an older, smaller family size.
+
 ## [2.11.1]
 
 The truncation marker now works for Responses API streams on Open WebUI 0.13.1+. No metric or valve changed.

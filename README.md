@@ -19,10 +19,13 @@ Each metric only appears when it has a value, so the line stays clean for models
 
 ## Installation
 
-1. In Open WebUI, open **Admin Panel → Functions** (or **Workspace → Functions**).
+1. In Open WebUI, open **Admin Panel → Functions**.
 2. Click **+** to add a new function.
 3. Copy the entire contents of [`usage_display.py`](usage_display.py) and paste it in.
 4. Save, then enable the filter for the models you want it on.
+
+It is a **function** (a filter), not a tool: pasted into **Workspace → Tools** it fails to save with
+`No Tools class found in the module`.
 
 No `pip install`, no dependencies to add. `tiktoken` is **optional** - it's only used to *estimate*
 tokens when a provider reports no usage; the plugin loads fine without it.
@@ -234,6 +237,9 @@ Turn on the **`debug_mode`** valve and open the **"Token Usage & Cost Display - 
   the turn, and no per-request value is left. `📐` then adds the average cache per request and is marked `≈`;
   it runs a little low, as later requests read a longer cached prefix. Open WebUI older than 0.11.2 gives no
   request count, so there `📐` keeps the sum (too high) with `≈`.
+- On Open WebUI 0.14.1+, a gateway that sends `input_tokens_details: null` with its usage (new-api does) makes Open
+  WebUI drop the whole-response cache count, so on a response with tool calls `💾` shows the last request only and
+  an estimated cost comes out too high.
 - In multi-round tool turns, Open WebUI only carries the last round's timing fields (Ollama, llama.cpp), so those can reflect the final round rather than the whole turn. The same holds for the truncation marker: it reflects the last request of the turn.
 - With `debug_mode` on, the debug source (valves snapshot with secrets masked, balance) is sent to everyone in a
   shared chat and kept in share links, like the stats line itself. Open WebUI's source window cuts text above

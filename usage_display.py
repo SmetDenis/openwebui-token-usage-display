@@ -3,7 +3,7 @@ title: Token Usage & Cost Display
 author: smetdenis
 author_url: https://github.com/SmetDenis
 git_url: https://github.com/SmetDenis/openwebui-token-usage-display.git
-version: 2.11.1
+version: 2.11.2
 license: MIT
 description: Shows token counts (input/output/total, running chat token total, reasoning, cached, audio), generation time, tokens/sec, native prefill tokens/sec, context-window utilization, a truncation marker when a response hits its output-token limit, message/chat cost and (opt-in) the remaining OpenRouter account balance below each AI response. The metric order, separator, icon style (emoji/simple/off), compact number format and a cost-display threshold are admin-configurable. Reads OWUI-normalized usage across providers (OpenAI Chat & Responses API, Anthropic, Gemini, Ollama, llama.cpp), falls back to tiktoken. Cost is native when the provider/proxy reports it (OpenRouter/LiteLLM), or optionally estimated from models.dev prices. Context sizes come first from the live window of a llama-swap / llama.cpp router reached through the model's own OWUI connection, then from what the serving backend lists for the model (llama.cpp, llama-swap, vLLM), then from an opt-in llama.cpp/llama-swap probe, an optional live models.dev fetch and a built-in table (seeded from models.dev). Workspace/custom ("agent") models resolve context and cost via their base model. Works on Open WebUI 0.9.0+ (built around the 0.10.x structured-output/normalized-usage model; degrades gracefully on 0.9.x). tiktoken is optional (soft import). With debug_mode, the diagnostic payload also carries the selected model/provider (sanitized, safe to share), a full cost breakdown with price provenance (incl. the provider's own cost_details when present), a web-search-usage hint, context-window provenance, and a valves snapshot.
 required_open_webui_version: 0.9.0
@@ -49,10 +49,18 @@ from __future__ import annotations
 #     from a pipe or a pass-through proxy: OWUI's own chat path calls an
 #     OpenAI-compatible /chat/completions even for api.anthropic.com). Since
 #     0.13.0 a non-streaming Responses reply carries both families (the input_*/
-#     output_* keys copied to prompt_*/completion_*) -> every reader takes the
-#     first family that has a value, never both, so nothing is counted twice.
+#     output_* keys copied to prompt_*/completion_*) -> the two are never added
+#     up, so nothing is counted twice.
+#   * The two families differ on a turn of several model calls since 0.14.1:
+#     merge_usage sums the details only into input_*/output_tokens_details, and
+#     prompt_*/completion_tokens_details keep the LAST call's. Through 0.14.0 each
+#     family held the sum of what the calls sent in it. Neither can exceed the
+#     turn's real count -> every whole-turn detail is the larger of the two
+#     (_turn_detail_num). Known loss: a provider that sends
+#     `input_tokens_details: null` (new-api) gets no sum from 0.14.1+ at all, so
+#     the last call's count is all that is left there.
 #   * merge_usage sums input/output/total + top-level cost (USAGE_COST_KEYS) +
-#     *_tokens_details, but NOT Ollama/llama.cpp durations, nor (through 0.12.4)
+#     *_tokens_details (above), but NOT Ollama/llama.cpp durations, nor (through 0.12.4)
 #     the top-level Anthropic cache fields -> in multi-round tool turns the token
 #     totals AND the native cost cover the whole turn (every LLM round-trip is
 #     summed), while timing reflects the last round only (an OWUI limitation we
@@ -151,7 +159,7 @@ _modelsdev_cache: dict[str, Any] = {"map": None, "expiry": 0.0, "status": "not_f
 _modelsdev_prices_cache: dict[str, Any] = {"map": None, "expiry": 0.0, "status": "not_fetched", "fetched_at": None}
 
 # Static context-window table — offline default, seeded from models.dev (2026-07), refreshed before every
-# release from the report of scripts/refresh_tables.py (last: 2026-11). Hand-written on purpose: family keys
+# release from the report of scripts/refresh_tables.py (last: 2026-12). Hand-written on purpose: family keys
 # keep older and future members covered. Matched as a case-insensitive substring of the model id; the
 # LONGEST matching key wins, so specific keys (gpt-4o) override generic ones (gpt-4). Enable the
 # `fetch_context_from_modelsdev` valve for always-current sizes across every model.
@@ -217,7 +225,9 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "grok-3": 131072,
     "grok": 256000,
     # --- Mistral ---
+    "mistral-5": 1048576,
     "mistral-large-4": 1048576,
+    "mistral-large-latest": 1048576,
     "mistral-large": 262144,
     "mistral-medium": 262144,
     "mistral-small": 262144,
@@ -231,6 +241,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "pixtral": 128000,
     "mistral": 32768,
     # --- Alibaba Qwen (the proprietary flash/plus/max lines are 1M; open weights vary by host) ---
+    "qwen4-max": 1000000,
+    "qwen4-35b-a3b": 1000000,
     "qwen3.8-omni-flash": 1000000,
     "qwen3.8-flash": 1000000,
     "qwen3.8-max": 1000000,
@@ -258,6 +270,8 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "kimi-k2": 262144,
     "kimi": 200000,
     # --- Zhipu GLM ---
+    "glm-5.4": 1000000,
+    "glm-5-4": 1048576,  # Mistral's id for it (zai-glm-5-4)
     "glm-5.3": 1000000,
     "glm-5-3": 1048576,  # Mistral's id for it (zai-glm-5-3)
     "glm-5.2": 1000000,
@@ -270,6 +284,7 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
     "glm-4.5": 131072,
     "glm": 131072,
     # --- MiniMax ---
+    "minimax-m4": 1000000,
     "minimax-m3": 1000000,
     "minimax": 204800,
     # --- Cohere Command ---
@@ -291,60 +306,72 @@ _STATIC_CONTEXT_SIZES: dict[str, int] = {
 # or price_map. Rates are models.dev's base tier (long-context tiers are not modelled) and its own
 # cache_read/cache_write fields; an id several vendors list keeps the first vendor's price.
 # BEGIN generated static prices
-# models.dev https://models.dev/api.json of 2026-11-12: 42 models released on or after 2026-07-12.
+# models.dev https://models.dev/api.json of 2026-12-28: 54 models released on or after 2026-08-28.
 _STATIC_PRICES: dict[str, dict[str, float]] = {
     # --- openai ---
     "gpt-6-astra": {"input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5},
+    "gpt-6-astra-healthcare": {"input": 10.0, "output": 50.0, "cache_read": 1.0},
     "gpt-6-luna": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
+    "gpt-6-luna-healthcare": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
     "gpt-6-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
     "gpt-6.1-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.1-sol-healthcare": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
     "gpt-6.1-terra": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
-    "gpt-daybreak-blue-latest": {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0},
-    "gpt-daybreak-red-latest": {"input": 12.5, "output": 75.0, "cache_read": 1.25, "cache_write": 15.625},
+    "gpt-6.1-terra-healthcare": {"input": 1.0, "output": 5.0, "cache_read": 0.05, "cache_write": 1.25},
+    "gpt-6.2-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.2-astra-healthcare": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.2-sol": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.2-sol-healthcare": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "gpt-6.3-astra": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
+    "gpt-6.3-astra-healthcare": {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0},
     # --- anthropic ---
     "claude-fable-5-1": {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_write": 12.5},
     "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.2, "cache_write": 10.0},
     "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.125},
-    "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25},
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0},
+    "claude-opus-5-6": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0},
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
+    "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5},
     # --- google ---
-    "gemini-3.5-flash-lite": {"input": 0.3, "output": 2.5, "cache_read": 0.03},
-    "gemini-3.6-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-3.7-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-4-argon": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
-    "gemini-4-carbon": {"input": 2.0, "output": 10.0, "cache_read": 0.1},
-    "gemini-flash-latest": {"input": 0.75, "output": 3.75, "cache_read": 0.075},
-    "gemini-flash-lite-latest": {"input": 0.3, "output": 2.5, "cache_read": 0.03},
+    "gemini-3.8-flash": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+    "gemini-4-carbon": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+    "gemini-4-hydrogen": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
+    "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_read": 0.15},
+    "gemini-flash-latest": {"input": 1.5, "output": 7.5, "cache_read": 0.15},
+    "gemini-helium": {"input": 1.5, "output": 7.5, "cache_read": 0.075},
     # --- deepseek ---
     "deepseek-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
-    "deepseek-v4-pro": {"input": 0.66, "output": 1.98, "cache_read": 0.022},
     # --- xai ---
-    "grok-4.6": {"input": 2.0, "output": 6.0, "cache_read": 0.5},
     "grok-4.7": {"input": 2.0, "output": 6.0, "cache_read": 0.5},
     # --- moonshotai ---
-    "kimi-k3": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.0},
     "kimi-k3.1-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.0},
     "kimi-k3.1-pro-highspeed": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
     # --- zai ---
-    "glm-5.3": {"input": 1.4, "output": 4.4, "cache_read": 0.26},
-    "glm-5.3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
     "glm-5.3-flashx": {"input": 0.37, "output": 1.25, "cache_read": 0.075},
+    "glm-5.3-flashx-legal": {"input": 0.37, "output": 1.25, "cache_read": 0.075},
+    "glm-5.4": {"input": 1.4, "output": 4.4, "cache_read": 0.26},
     # --- minimax ---
     "minimax-m3.1-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.015},
+    "minimax-m4": {"input": 0.8, "output": 3.1, "cache_read": 0.05},
+    "minimax-m4-highspeed": {"input": 1.6, "output": 6.2, "cache_read": 0.1},
     # --- mistral ---
     "deepseek-v4-1-flash-1017": {"input": 0.3, "output": 1.2, "cache_read": 0.007},
+    "mistral-5-flash": {"input": 0.21, "output": 0.6, "cache_read": 0.025},
+    "mistral-5-nano": {"input": 0.105, "output": 0.3, "cache_read": 0.0125},
     "mistral-large-4": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
-    "mistral-large-4-0-8": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
-    "zai-glm-5-3": {"input": 1.4, "output": 4.4, "cache_read": 0.14},
-    "zai-glm-5-3-flash": {"input": 0.15, "output": 0.5, "cache_read": 0.03},
+    "mistral-large-latest": {"input": 0.7, "output": 2.1, "cache_read": 0.07},
+    "zai-glm-5-4": {"input": 1.4, "output": 4.4, "cache_read": 0.18},
     # --- alibaba ---
-    "deepseek-v4-flash-0731": {"input": 0.44, "output": 1.32, "cache_read": 0.088},
-    "qwen3.7-flash": {"input": 0.03, "output": 0.13, "cache_read": 0.006, "cache_write": 0.0375},
-    "qwen3.8-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016, "cache_write": 0.2},
-    "qwen3.8-max": {"input": 2.0, "output": 6.0, "cache_read": 0.25, "cache_write": 2.5},
+    "deepseek-v4.1-flash-1214": {"input": 0.3, "output": 1.2, "cache_read": 0.006},
+    "kimi-k3.1-pro-prime": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+    "mindlab/macaron-v1.1-coding-venti": {"input": 1.19, "output": 3.74, "cache_read": 0.22, "cache_write": 0.22},
+    "mindlab/macaron-v1.1-venti": {"input": 1.19, "output": 3.74, "cache_read": 0.22, "cache_write": 0.22},
+    "mindlab/macaron-v1.1-venti-max": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
+    "mindlab/macaron-v1.1-venti-pro": {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 0.1},
+    "mindlab/macaron-v1.1-venti-ultra": {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 4.0},
     "qwen3.8-omni-flash": {"input": 0.15, "output": 0.47, "cache_read": 0.016},
+    "qwen4-35b-a3b": {"input": 0.06, "output": 0.36, "cache_read": 0.003, "cache_write": 0.075},
+    "qwen4-max": {"input": 1.413, "output": 4.24, "cache_read": 0.071, "cache_write": 1.767},
 }
 # END generated static prices
 
@@ -386,6 +413,19 @@ def _detail_num(usage: object, group: str, key: str) -> int | float | None:
     if isinstance(group_dict, dict):
         return _num(group_dict.get(key))
     return None
+
+
+def _turn_detail_num(usage: object, side: Literal["input", "output"], key: str) -> int | float | None:
+    """Whole-turn detail count (cached, reasoning, ...): the larger of the two detail families.
+
+    On a turn of several model calls OWUI 0.14.1+ sums the details into input_*/output_tokens_details and
+    leaves the last call's in prompt_*/completion_tokens_details; older versions sum each family on its own.
+    Neither can exceed the turn's real count, so the larger one is the closest to it whichever version merged
+    the usage (a stored message does not say). One call's own numbers are read with `_detail_num` instead.
+    """
+    alias = "prompt" if side == "input" else "completion"
+    counts = [_detail_num(usage, f"{family}_tokens_details", key) for family in (side, alias)]
+    return max((n for n in counts if n is not None), default=None)
 
 
 def _get_last_assistant_message_obj(messages: list[Any]) -> dict[str, Any]:
@@ -1539,10 +1579,7 @@ class Filter:
                 # cover only part of it (always True when merge_usage saw such a call; absent before 0.12.5).
                 result["incomplete"] = usage.get("incomplete") is True
 
-            # Reasoning: Chat Completions vs Responses API naming.
-            result["reasoning"] = _detail_num(usage, "completion_tokens_details", "reasoning_tokens") or _detail_num(
-                usage, "output_tokens_details", "reasoning_tokens"
-            )
+            result["reasoning"] = _turn_detail_num(usage, "output", "reasoning_tokens")
 
             # Cache tokens + cache semantics (subset-of-input vs on-top) — see _cache_and_fresh.
             cache = self._cache_and_fresh(usage, result["input"])
@@ -1552,13 +1589,9 @@ class Filter:
             result["input_has_cache"] = cache["input_has_cache"]
             result["fresh_input"] = cache["fresh_input"]
 
-            # Audio tokens (input+output), either naming.
-            audio_out = _detail_num(usage, "completion_tokens_details", "audio_tokens") or _detail_num(
-                usage, "output_tokens_details", "audio_tokens"
-            )
-            audio_in = _detail_num(usage, "prompt_tokens_details", "audio_tokens") or _detail_num(
-                usage, "input_tokens_details", "audio_tokens"
-            )
+            # Audio tokens (input+output).
+            audio_out = _turn_detail_num(usage, "output", "audio_tokens")
+            audio_in = _turn_detail_num(usage, "input", "audio_tokens")
             total_audio = (audio_in or 0) + (audio_out or 0)
             result["audio"] = total_audio or None
 
@@ -1614,12 +1647,10 @@ class Filter:
         `fresh_input` is the full-price (uncached) input for BOTH shapes, so callers price and
         total uniformly without a per-provider branch.
         """
-        # Not an `or`-chain: a measured `cached_tokens: 0` must stay 0, or a cache-write-only turn behind a proxy
-        # (detail dict + top-level cache_creation) would be taken for Anthropic-native and count the write twice.
-        pt_cached = _detail_num(usage, "prompt_tokens_details", "cached_tokens")
-        if pt_cached is None:
-            pt_cached = _detail_num(usage, "input_tokens_details", "cached_tokens")
-        pt_cache_creation = _detail_num(usage, "prompt_tokens_details", "cache_creation_tokens")
+        # A measured `cached_tokens: 0` stays 0 here, not None, or a cache-write-only turn behind a proxy (detail
+        # dict + top-level cache_creation) would be taken for Anthropic-native and count the write twice.
+        pt_cached = _turn_detail_num(usage, "input", "cached_tokens")
+        pt_cache_creation = _turn_detail_num(usage, "input", "cache_creation_tokens")
         anth_read = _num(usage.get("cache_read_input_tokens"))
         # ...but a zero detail beside a POSITIVE top-level read is a skeleton, not a fold (a fold copies the read
         # into the detail), so it keeps the pre-2.9.1 reading: native, cache on top.

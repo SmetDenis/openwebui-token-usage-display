@@ -89,6 +89,9 @@ against OWUI v0.11.0 + a `v0.11.0...v0.11.1` diff check (2026-08):
   change. Non-streaming Responses replies now carry a real `finish_reason` and both detail-key families
   (`input_*` copied to `prompt_*`), and a truncated Responses stream keeps its usage; the NOTE block says so,
   and no reader counts a family twice. Details: `docs/owui-map.md`, "What changed in v0.13.0".
+- Usage merging re-checked in v0.14.3 (2026-12-28, v2.11.2, issue #62): since 0.14.1 the whole-turn detail sums are
+  only in `input_*`/`output_tokens_details`, the other pair is the last call's. The NOTE block says so. Details:
+  `docs/owui-map.md`, "Usage details across model calls".
 
 Any change to token/cost/context reading must be reconciled against this block AND re-verified
 against real OWUI source of the version being targeted — never against memory or docs.
@@ -487,9 +490,9 @@ used for the live models.dev prices and `_STATIC_PRICES` (see Price above). Clas
 ## Token extraction — `_extract_tokens` (`:1013-1072`)
 
 - Key priority: `input_tokens` → `prompt_tokens` → `prompt_eval_count` (Ollama) → `prompt_n`
-  (llama.cpp); analogous for output. Reasoning: `completion_tokens_details.reasoning_tokens` (Chat
-  Completions) → `output_tokens_details.reasoning_tokens` (Responses API). Audio: sum of the
-  in/out `audio_tokens` detail keys.
+  (llama.cpp); analogous for output.
+- **Details — `_turn_detail_num(usage, side, key)`** (v2.11.2, issue #62): reasoning, audio (in + out), cached and
+  `cache_creation_tokens` are each the **larger** of the two detail families. See "Whole-turn details" below.
 - **Cache — `_cache_and_fresh` (`:1103-1142`), the subtlest logic.** `native_anthropic` = top-level
   `cache_read_input_tokens`/`cache_creation_input_tokens` present AND no `*_tokens_details` cache
   keys → cache is *on top* of reported input. Otherwise (OpenAI, or a proxy that folded Anthropic
@@ -608,6 +611,35 @@ stale. All aiohttp fetchers catch broad `Exception` and degrade to `{}`/`None`.
   last models.dev fetch — a failed fetch used to look exactly like an unlisted model) and
   `cost_debug.cumulative_unpriced_messages`.
 
+### Whole-turn details: the larger family — design decisions (v2.11.2, issue #62)
+
+- **Root cause:** the plugin read `prompt_*`/`completion_tokens_details` first and the NOTE block called the order
+  irrelevant, which held only while OWUI summed both families. 0.14.1 stopped doing that (`docs/owui-map.md`,
+  "Usage details across model calls"). The 0.13.0 test had equal numbers in both families, so it passed in any
+  order. Rule since then: **test data for a merged turn has different numbers in every call and family.**
+- **Wider than the report** (`💾`, `🧠`): `🔊` was wrong too; `_cost_components` priced the earlier calls' cache as
+  fresh input (about 9x too high on the reporter's numbers at `gpt-6.1-sol` prices), `💰Σ` with it; and a proxy
+  that repeats the cache read at the top level looked Anthropic-native when the last call missed the cache, which
+  doubled the cache in `Σ`/`🧮`/`📐`. No real sender of that last shape was found: LiteLLM always sends a write
+  count next to it for Anthropic and Bedrock, and `null` instead of `0` for Gemini.
+- **`max` of the two families.** Whatever version merged the usage, each family holds the sum of some of the turn's
+  calls, so neither can exceed the real count and the larger one is the closest. A stored message does not say
+  which version merged it, so no rule can tell the cases apart exactly. On 40,000 random turns through the real
+  merge code of five versions it was never above the real count and never worse than the rules below.
+- **Rejected:** `input_*`/`output_*` first, the other pair as fallback (the reporter's suggestion): wrong when a
+  gateway sends a zero placeholder there, or when a turn mixes a Responses and a Chat Completions call on
+  0.13.0-0.14.0. The same with a fallback on zero: still wrong for the mixed turn. Adding the families up: doubles
+  every single-call Responses reply on 0.13.0+. Branching on the OWUI version: stored messages carry none.
+- **Rejected: collecting each call's usage in the `stream` hook.** It would restore the sum OWUI loses on
+  `input_tokens_details: null` and give `📐` the exact last-call cache for Anthropic-native usage (`≈` today). But
+  it sees no non-streaming reply, no stored message and no usage from before a "Continue Response", so it becomes
+  a second source of truth: the chat totals, recomputed from stored usage, would disagree with the line above
+  them. Look again if a debug payload shows `≈` in `📐` far off; then collect only the last call's cache.
+- **The `stream` hook still reads with `_detail_num`:** it sees one call's raw chunk.
+- **Found on the way, not fixed here:** new-api sends `output_tokens: 0` beside a real `completion_tokens` (Claude;
+  for Gemini `input_tokens: 0` as well). OWUI 0.12.5+ keeps the zero as measured, so `⬇︎` (`⬆︎`) reads 0. Taken
+  from new-api's source and golden files, not from a live reply.
+
 ### Design decisions (v2.11.0, PR #51)
 
 - **Per-call metadata, not usage or module-global state.** OWUI's request/stream/outlet hooks
@@ -677,7 +709,9 @@ Every guard, with its trigger, handling and covering test (`tests/test_usage_dis
 | single output token, no inter-token latency | prefill still captured from native timing | `stream` | `test_prefill_single_output_token_has_no_inter_token_latency` |
 | fewer than 64 new tokens or high t/s | configurable threshold hides tiny prefills; whole t/s above 1000 | `_render_prefill` | `test_render_prefill_minimum_new_token_count`, `test_render_prefill_precision` |
 | proxy folds Anthropic cache into details | treated as subset (no double count) | `:1127-1134` | `test_cache_and_fresh_openai_subset` / `_anthropic_native_on_top` |
-| non-streaming Responses usage with both detail families (OWUI 0.13.0) | first family read, never both; one call and a merged two-call turn | `_cache_and_fresh`, `_extract_tokens` | `test_outlet_reads_owui_0130_responses_usage_with_both_detail_families_once` |
+| tool turn merged by OWUI 0.14.1+: sums only in `input_*`/`output_tokens_details` (v2.11.2, #62) | the larger family; same line as for the turn merged by 0.14.0, cost and chat totals included | `_turn_detail_num` | `test_outlet_reads_whole_turn_details_whichever_family_owui_sums_them_into` |
+| detail families that disagree, are zero, `null` or absent | larger one; a measured zero stays 0 | `_turn_detail_num` | `test_turn_detail_num_takes_the_larger_family` |
+| non-streaming Responses usage with both detail families (OWUI 0.13.0) | never added up; one call and a merged two-call turn | `_cache_and_fresh`, `_extract_tokens` | `test_outlet_reads_owui_0130_responses_usage_with_both_detail_families_once` |
 | `auto` mode, no native cost key | never estimates/fetches | `:1442-1446` | `test_resolve_cost_auto_no_native_key_never_estimates` |
 | zero-value token bag | cost `None` | `:1583-1584` | `test_cost_components_zero_token_bag_returns_none` |
 | price missing `input`+`output` rates | cost `None` | `:1561-1564` | `test_cost_components_none_price_or_no_rates` |
